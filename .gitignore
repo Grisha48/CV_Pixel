@@ -1,0 +1,23 @@
+# Виртуальное окружение
+venv/
+.venv/
+
+# Ваши папки
+test_videos/
+output/
+
+# Ваши файлы
+out.mp4
+output.mp4
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Логи
+*.log
+
+# IDE
+.vscode/
+.idea/
