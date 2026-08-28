@@ -50,35 +50,39 @@ class FaceDetector:
         model_name: str = 'yolov11n-face',
         conf_threshold: float = 0.5,
         device: str = 'cuda',
+        model_path: Optional[str] = None,
         **kwargs
     ):
         """
         Initialize YOLO face detector
-        
+
         Args:
-            model_name: Model to use (see SUPPORTED_MODELS)
+            model_name: Model to use (see SUPPORTED_MODELS); ignored if model_path given
             conf_threshold: Detection confidence threshold (0-1)
             device: 'cuda' or 'cpu'
+            model_path: Path to local .pt weights (takes priority over model_name)
         """
         self.model_name = model_name
         self.conf_threshold = conf_threshold
         self.device = device
-        
-        # Validate model
-        if model_name not in self.SUPPORTED_MODELS:
-            available = ', '.join(self.SUPPORTED_MODELS.keys())
-            raise ValueError(f"Model '{model_name}' not supported. Available: {available}")
-        
-        # Check ultralytics version
-        self._check_ultralytics_version()
-        
+        self.model_path = model_path
+
+        if model_path is None:
+            # Validate model name for auto-download
+            if model_name not in self.SUPPORTED_MODELS:
+                available = ', '.join(self.SUPPORTED_MODELS.keys())
+                raise ValueError(f"Model '{model_name}' not supported. Available: {available}")
+            self._check_ultralytics_version()
+        elif not Path(model_path).is_file():
+            raise FileNotFoundError(f"Face model not found: {model_path}")
+
         # Load model
         self.model = self._load_model()
-        
+
         # Warmup
         self._warmup()
-        
-        logger.info(f"✓ Face detector ready: {model_name}")
+
+        logger.info(f"✓ Face detector ready: {model_path or model_name}")
         logger.info(f"  Confidence threshold: {conf_threshold}")
         logger.info(f"  Device: {device}")
 
@@ -103,13 +107,24 @@ class FaceDetector:
             raise RuntimeError("ultralytics not installed. Run: pip install ultralytics")
 
     def _load_model(self):
-        """Load YOLO model with auto-download"""
+        """Load YOLO model from local path or with auto-download"""
         from ultralytics import YOLO
+
+        if self.model_path is not None:
+            logger.info(f"Loading local face model: {self.model_path}")
+            model = YOLO(str(self.model_path))
+            if self.device == 'cuda' and torch.cuda.is_available():
+                model.to('cuda')
+                logger.info("✓ Model on GPU")
+            else:
+                logger.info("✓ Model on CPU")
+            return model
+
         import requests
-        
+
         model_info = self.SUPPORTED_MODELS[self.model_name]
         model_path = Path.home() / '.cache' / 'yolo-face' / f'{self.model_name}.pt'
-        
+
         # Download if not exists
         if not model_path.exists():
             logger.info(f"Downloading {self.model_name}...")

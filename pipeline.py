@@ -7,7 +7,7 @@ import numpy as np
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 from dataclasses import dataclass, asdict
 from collections import defaultdict
 import logging
@@ -75,7 +75,8 @@ class GazeTrackingPipeline:
         attr_stride: int = 6,               # считать раз в N кадров на трек
         attr_smooth_alpha: float = 0.5,     # EMA сглаживание
         min_face_size: int = 80,            # минимальный размер кропа (min(h, w))
-        deepface_backend: str = 'skip'      # 'skip' т.к. кропы уже готовы
+        deepface_backend: str = 'skip',     # 'skip' т.к. кропы уже готовы
+        rotate: int = 0                     # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
     ):
         """
         Initialize gaze tracking pipeline
@@ -96,6 +97,15 @@ class GazeTrackingPipeline:
         self.batch_size = batch_size
         self.yaw_threshold = yaw_threshold
         self.pitch_threshold = pitch_threshold
+
+        if rotate not in (0, 90, 180, 270):
+            raise ValueError("rotate must be 0, 90, 180 or 270")
+        self._rotate_code = {
+            0: None,
+            90: cv2.ROTATE_90_CLOCKWISE,
+            180: cv2.ROTATE_180,
+            270: cv2.ROTATE_90_COUNTERCLOCKWISE
+        }[rotate]
 
         self.enable_attributes = enable_attributes
         self.attr_stride = max(1, int(attr_stride))
@@ -118,8 +128,7 @@ class GazeTrackingPipeline:
         self.face_detector = FaceDetector(
             model_path=face_model_path,
             device=self.device,
-            conf_threshold=0.5,
-            iou_threshold=0.45
+            conf_threshold=0.5
         )
 
         logger.info("Initializing tracker...")
@@ -190,11 +199,20 @@ class GazeTrackingPipeline:
         if not cap.isOpened():
             raise ValueError(f"Cannot open video: {input_path}")
 
-        # Get video properties
+        # Get video properties.
+        # Raw .h264 elementary streams (bag camera chunks) carry no reliable
+        # fps/frame-count metadata — fall back to the known camera rate.
         fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or fps != fps or fps <= 0 or fps > 240:
+            logger.warning(f"Unreliable FPS from container ({fps}), assuming 25")
+            fps = 25.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            total_frames = 0  # unknown (raw stream)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if self._rotate_code in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+            width, height = height, width
 
         logger.info(f"Video info: {width}x{height}, {fps} FPS, {total_frames} frames")
 
@@ -208,7 +226,7 @@ class GazeTrackingPipeline:
         frame_buffer = []
         frame_indices = []
 
-        progress_bar = tqdm(total=total_frames, desc="Processing frames") if show_progress else None
+        progress_bar = tqdm(total=total_frames or None, desc="Processing frames") if show_progress else None
 
         frame_idx = 0
         while True:
@@ -216,25 +234,34 @@ class GazeTrackingPipeline:
             if not ret:
                 break
 
+            if self._rotate_code is not None:
+                frame = cv2.rotate(frame, self._rotate_code)
+
             frame_buffer.append(frame)
             frame_indices.append(frame_idx)
 
-            if len(frame_buffer) >= self.batch_size or frame_idx == total_frames - 1:
+            if len(frame_buffer) >= self.batch_size:
                 self._process_frame_batch(frame_buffer, frame_indices, out_writer)
                 frame_buffer = []
                 frame_indices = []
 
-            if progress_bar:
+            if progress_bar is not None:
                 progress_bar.update(1)
 
             frame_idx += 1
+
+        # Flush the tail batch (frame count from the container can't be trusted)
+        if frame_buffer:
+            self._process_frame_batch(frame_buffer, frame_indices, out_writer)
+
+        total_frames = frame_idx
 
         # Cleanup
         cap.release()
         if out_writer:
             out_writer.release()
 
-        if progress_bar:
+        if progress_bar is not None:
             progress_bar.close()
 
         # Calculate metrics
@@ -540,7 +567,10 @@ def main():
     parser.add_argument('input', help='Input video path')
     parser.add_argument('--output', default='output.mp4', help='Output video path')
     parser.add_argument('--metrics', default='metrics.json', help='Metrics JSON path')
-    parser.add_argument('--face-model', help='Path to YOLOv8-face model')
+    default_face_model = Path(__file__).resolve().parent / 'yolov11n-face.pt'
+    parser.add_argument('--face-model',
+                        default=str(default_face_model) if default_face_model.is_file() else None,
+                        help='Path to YOLO face model (.pt)')
     parser.add_argument('--device', default='cuda', help='Device (cuda/cpu)')
     parser.add_argument('--batch-size', type=int, default=8, help='Batch size')
     parser.add_argument('--yaw-threshold', type=float, default=15.0, help='Yaw threshold')
@@ -554,6 +584,8 @@ def main():
     parser.add_argument('--df-backend', default='skip', help='DeepFace detector backend (use "skip")')
 
     parser.add_argument('--no-viz', action='store_true', help='Skip visualization')
+    parser.add_argument('--rotate', type=int, default=0, choices=[0, 90, 180, 270],
+                        help='Rotate frames clockwise before processing (bag cameras are mounted sideways)')
 
     args = parser.parse_args()
 
@@ -568,7 +600,8 @@ def main():
         attr_stride=args.attr_stride,
         attr_smooth_alpha=args.attr_alpha,
         min_face_size=args.min_face,
-        deepface_backend=args.df_backend
+        deepface_backend=args.df_backend,
+        rotate=args.rotate
     )
 
     # Process video

@@ -62,21 +62,47 @@ class HeadPoseEstimator:
     
     def estimate_batch(self, face_imgs: List[np.ndarray]) -> List[Tuple[float, float, float]]:
         """
-        Estimate head poses for batch of face images
-        
+        Estimate head poses for batch of face images.
+        Runs a single batched forward pass through the underlying network;
+        falls back to per-image predict() if the package internals differ.
+
         Args:
-            face_imgs: List of face images
-            
+            face_imgs: List of face images (BGR)
+
         Returns:
             List of (yaw, pitch, roll) tuples
         """
-        poses = []
-        
-        for face_img in face_imgs:
-            pose = self.estimate_pose(face_img)
-            poses.append(pose)
-        
-        return poses
+        if not face_imgs:
+            return []
+
+        try:
+            return self._estimate_batch_fast(face_imgs)
+        except Exception as e:
+            logger.warning(f"Batched pose estimation failed ({e}), falling back to per-image")
+            return [self.estimate_pose(img) for img in face_imgs]
+
+    def _estimate_batch_fast(self, face_imgs: List[np.ndarray]) -> List[Tuple[float, float, float]]:
+        """Single forward pass for all crops via sixdrepnet internals"""
+        from PIL import Image
+        from sixdrepnet import utils as sixd_utils
+
+        net = self.model.model            # underlying torch module
+        transform = self.model.transformations
+        device = next(net.parameters()).device
+
+        tensors = []
+        for img in face_imgs:
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            tensors.append(transform(Image.fromarray(rgb)))
+        batch = torch.stack(tensors).to(device)
+
+        with torch.no_grad():
+            rot_mats = net(batch)
+            euler = sixd_utils.compute_euler_angles_from_rotation_matrices(rot_mats) * 180.0 / np.pi
+            euler = euler.cpu().numpy()
+
+        # euler columns: pitch, yaw, roll -> return (yaw, pitch, roll)
+        return [(float(e[1]), float(e[0]), float(e[2])) for e in euler]
     
     @staticmethod
     def is_looking_at_camera(
