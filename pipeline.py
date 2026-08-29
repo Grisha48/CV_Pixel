@@ -174,10 +174,22 @@ class GazeTrackingPipeline:
                     enforce_detection=False
                 )
 
-        # Живые счётчики для HUD на видео
-        self._unique_people = 0
+        # Re-ID эмбеддер (использует те же гейт-кропы, что и атрибуты)
+        self.face_embedder = None
+        if self.enable_attributes:
+            try:
+                from face_embedder import OnnxFaceEmbedder
+                self.face_embedder = OnnxFaceEmbedder()
+            except Exception as e:
+                logger.warning(f"Face embedder unavailable ({e}) — re-ID disabled")
+
+        # Галерея персон для re-ID и живые счётчики для HUD
+        self._gallery: Dict[int, Dict[str, Any]] = {}   # person_key -> {emb, last_seen}
+        self._persons = 0        # уникальные по эмбеддингу
+        self._anon_count = 0     # треки >=0.5s, у которых (пока) нет эмбеддинга
         self._attention_total_s = 0.0
         self._dt = self.detect_stride / 25.0        # уточняется в process_video
+        self._fps = 25.0                            # уточняется в process_video
         self._min_person_samples = 7                # уточняется в process_video
 
         # Track data storage
@@ -195,7 +207,10 @@ class GazeTrackingPipeline:
                 'age_ema': None,
                 'gender_votes': {'Man': 0, 'Woman': 0},
                 'emotion_ema': {},          # dict: emotion -> score (EMA)
-                'last_attr_frame': -10**9
+                'last_attr_frame': -10**9,
+                'emb': None,                # средний эмбеддинг лица трека
+                'emb_n': 0,
+                'person_key': None          # id персоны после re-ID
             }
         })
 
@@ -244,6 +259,7 @@ class GazeTrackingPipeline:
         logger.info(f"Video info: {width}x{height}, {fps} FPS, {total_frames} frames")
 
         self._dt = self.detect_stride / fps
+        self._fps = fps
         self._min_person_samples = max(1, int(round(self.MIN_PERSON_SECONDS / self._dt)))
 
         # Prepare output video writer
@@ -423,8 +439,10 @@ class GazeTrackingPipeline:
                     tdata['look_count'] = tdata.get('look_count', 0) + 1
                     self._attention_total_s += self._dt
                     looking_now += 1
-                if len(tdata['frames']) == self._min_person_samples:
-                    self._unique_people += 1
+                if (len(tdata['frames']) == self._min_person_samples
+                        and tdata['attr'].get('person_key') is None):
+                    tdata['counted_anon'] = True
+                    self._anon_count += 1
 
                 # Пол/возраст: только фронтальные крупные лица (углы уже известны)
                 if (self.enable_attributes and self.attr_analyzer is not None
@@ -449,8 +467,17 @@ class GazeTrackingPipeline:
 
             if attr_crops:
                 analyzed = self.attr_analyzer.analyze_batch(attr_crops)
-                for tr, res in zip(attr_tracks, analyzed):
+                for tr, res, crop in zip(attr_tracks, analyzed, attr_crops):
                     self._update_track_attributes(tr.track_id, frame_idx, res)
+                    # Re-ID: эмбеддинг с того же кропа (центр окна 1.5x = бокс лица);
+                    # 6 замеров на трек достаточно, дальше личность зафиксирована
+                    if (self.face_embedder is not None
+                            and self.track_data[tr.track_id]['attr']['emb_n'] < 6):
+                        mh = max(1, crop.shape[0] // 6)
+                        mw = max(1, crop.shape[1] // 6)
+                        emb = self.face_embedder.embed(crop[mh:-mh, mw:-mw])
+                        if emb is not None:
+                            self._update_person_identity(tr.track_id, emb, frame_idx)
 
             if out_writer and vis_frame is not None:
                 self._draw_hud(vis_frame, len(valid_tracks), looking_now)
@@ -554,6 +581,45 @@ class GazeTrackingPipeline:
 
             if out_writer:
                 out_writer.write(frame)
+
+    def _update_person_identity(self, track_id: int, emb: np.ndarray, frame_idx: int):
+        """Копим эмбеддинг трека; после 2+ замеров сопоставляем с галереей персон"""
+        attr = self.track_data[track_id]['attr']
+        if attr['emb'] is None:
+            attr['emb'] = emb.copy()
+        else:
+            attr['emb'] += emb
+        attr['emb_n'] += 1
+        if attr['emb_n'] < 2:
+            return  # одна выборка слишком шумная для вердикта
+
+        tnorm = attr['emb'] / (np.linalg.norm(attr['emb']) + 1e-9)
+        key = attr['person_key']
+        if key is None:
+            memory_frames = self.REID_MEMORY_S * self._fps
+            best_key, best_sim = None, 0.0
+            for k, g in self._gallery.items():
+                if frame_idx - g['last_seen'] > memory_frames:
+                    continue
+                sim = float(np.dot(tnorm, g['emb']))
+                if sim > best_sim:
+                    best_sim, best_key = sim, k
+            if best_key is not None and best_sim >= self.REID_THRESH:
+                key = best_key
+            else:
+                self._persons += 1
+                key = self._persons
+                self._gallery[key] = {'emb': tnorm.copy(), 'last_seen': frame_idx}
+            attr['person_key'] = key
+            td = self.track_data[track_id]
+            if td.get('counted_anon'):
+                td['counted_anon'] = False
+                self._anon_count -= 1
+
+        g = self._gallery[key]
+        g['emb'] = g['emb'] * 0.7 + tnorm * 0.3
+        g['emb'] /= np.linalg.norm(g['emb']) + 1e-9
+        g['last_seen'] = frame_idx
 
     def _ema_update(self, prev: Optional[float], new: Optional[float]) -> Optional[float]:
         if new is None:
@@ -688,7 +754,7 @@ class GazeTrackingPipeline:
         """Сводка в шапке кадра: людей в кадре / смотрят / всего / внимание"""
         scale = max(0.75, frame.shape[1] / 900.0)
         text = (f"IN FRAME {in_frame}   LOOKING {looking_now}   "
-                f"PEOPLE TOTAL {self._unique_people}   "
+                f"PEOPLE TOTAL {self._persons + self._anon_count}   "
                 f"ATTENTION {self._attention_total_s:.1f}s")
         font = cv2.FONT_HERSHEY_SIMPLEX
         (tw, th), _ = cv2.getTextSize(text, font, scale, 2)
@@ -782,8 +848,12 @@ class GazeTrackingPipeline:
     ATTR_MIN_FACE = 64      # мин. сторона лица для замера атрибутов (px)
     GENDER_MIN_CONF = 0.65  # минимальная уверенность модели, чтобы голос засчитался
     # Калибровка возраста: с гейтом по фронтальности остаточная систематика
-    # +5..+7 лет на записях сумок (замерено по ground truth 2026-08-29)
-    AGE_BIAS = -5.0
+    # ~+7 лет на записях сумок (ground truth 22 года, 2026-08-29)
+    AGE_BIAS = -7.5
+
+    # Re-ID: склейка фрагментов треков одного человека по эмбеддингу лица
+    REID_THRESH = 0.4       # косинусная близость для "тот же человек"
+    REID_MEMORY_S = 180.0   # сколько секунд помним ушедшего человека
 
     MIN_PERSON_SECONDS = 0.5    # короче — считаем шумом (brief_detections)
     MIN_GLANCE_SECONDS = 0.2    # порог "взглянул"
@@ -816,28 +886,52 @@ class GazeTrackingPipeline:
         fps = metrics.fps or 25.0
         dt = self.detect_stride / fps  # секунд на один обработанный кадр
 
-        people = []
-        brief = 0
+        # --- Пофрагментные сводки треков ---
+        rawtracks = []
         for tid, d in self.track_data.items():
-            n_samples = len(d['frames'])
-            if n_samples == 0:
+            n = len(d['frames'])
+            if n == 0:
                 continue
-            time_in_frame = n_samples * dt
-            if time_in_frame < self.MIN_PERSON_SECONDS:
-                brief += 1
-                continue
-
             look = self._smooth_bool([bool(x) for x in d['looking_at_camera']])
-            attention_s = sum(look) * dt
-
-            # самый длинный непрерывный взгляд
             best_run = run = 0
             for v in look:
                 run = run + 1 if v else 0
                 best_run = max(best_run, run)
-
+            poses = np.array(d['poses']) if d['poses'] else np.zeros((0, 3))
             attr = d.get('attr', {})
-            gv = attr.get('gender_votes', {})
+            rawtracks.append({
+                'key': attr.get('person_key') if attr.get('person_key') is not None else f"t{tid}",
+                'n': n,
+                'first': min(d['frames']),
+                'last': max(d['frames']),
+                'att': sum(look) * dt,
+                'best_run': best_run * dt,
+                'gv': attr.get('gender_votes', {}),
+                'age': attr.get('age_ema'),
+                'yaw': float(poses[:, 0].mean()) if len(poses) else None,
+                'pitch': float(poses[:, 1].mean()) if len(poses) else None,
+            })
+
+        # --- Склейка фрагментов одного человека (re-ID по эмбеддингу лица) ---
+        groups: Dict[Any, List[Dict]] = {}
+        for t in rawtracks:
+            groups.setdefault(t['key'], []).append(t)
+
+        people = []
+        brief = 0
+        for key, trks in groups.items():
+            total_n = sum(t['n'] for t in trks)
+            time_in_frame = total_n * dt
+            if time_in_frame < self.MIN_PERSON_SECONDS:
+                brief += 1
+                continue
+
+            attention_s = sum(t['att'] for t in trks)
+
+            gv = {'Man': 0, 'Woman': 0}
+            for t in trks:
+                for k, v in t['gv'].items():
+                    gv[k] = gv.get(k, 0) + v
             votes = gv.get('Man', 0) + gv.get('Woman', 0)
             gender = None
             if votes >= self.MIN_GENDER_VOTES:
@@ -845,22 +939,26 @@ class GazeTrackingPipeline:
                 if cnt / votes >= self.MIN_GENDER_CONF:
                     gender = 'male' if top == 'Man' else 'female'
 
-            age = attr.get('age_ema')
-            poses = np.array(d['poses']) if d['poses'] else np.zeros((0, 3))
+            ages = [(t['age'], t['n']) for t in trks if t['age'] is not None]
+            age = sum(a * w for a, w in ages) / sum(w for _, w in ages) if ages else None
+
+            yaws = [(t['yaw'], t['n']) for t in trks if t['yaw'] is not None]
+            pitches = [(t['pitch'], t['n']) for t in trks if t['pitch'] is not None]
 
             people.append({
-                'person_id': tid,
-                'appeared_at_s': round(min(d['frames']) / fps, 2),
-                'left_at_s': round(max(d['frames']) / fps, 2),
+                'person_id': key if isinstance(key, int) else key,
+                'segments': len(trks),
+                'appeared_at_s': round(min(t['first'] for t in trks) / fps, 2),
+                'left_at_s': round(max(t['last'] for t in trks) / fps, 2),
                 'time_in_frame_s': round(time_in_frame, 2),
                 'attention_s': round(attention_s, 2),
                 'attention_share_pct': round(100 * attention_s / time_in_frame, 1),
-                'max_continuous_look_s': round(best_run * dt, 2),
+                'max_continuous_look_s': round(max(t['best_run'] for t in trks), 2),
                 'gender': gender,
                 'age': round(float(age)) if age is not None else None,
                 'age_group': self._age_group(age),
-                'avg_yaw_deg': round(float(poses[:, 0].mean()), 1) if len(poses) else None,
-                'avg_pitch_deg': round(float(poses[:, 1].mean()), 1) if len(poses) else None,
+                'avg_yaw_deg': round(sum(y * w for y, w in yaws) / sum(w for _, w in yaws), 1) if yaws else None,
+                'avg_pitch_deg': round(sum(p * w for p, w in pitches) / sum(w for _, w in pitches), 1) if pitches else None,
             })
 
         people.sort(key=lambda p: -p['attention_s'])
