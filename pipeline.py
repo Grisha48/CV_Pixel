@@ -72,8 +72,8 @@ class GazeTrackingPipeline:
         pitch_threshold: float = 10.0,
         # DeepFace attributes:
         enable_attributes: bool = True,
-        attr_stride: int = 6,               # считать раз в N кадров на трек
-        attr_smooth_alpha: float = 0.5,     # EMA сглаживание
+        attr_stride: int = 4,               # считать раз в N кадров на трек
+        attr_smooth_alpha: float = 0.35,    # EMA сглаживание
         min_face_size: int = 80,            # минимальный размер кропа (min(h, w))
         deepface_backend: str = 'skip',     # 'skip' т.к. кропы уже готовы
         rotate: int = 0,                    # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
@@ -165,7 +165,7 @@ class GazeTrackingPipeline:
             if attrs_backend == 'onnx':
                 from face_attributes_onnx import OnnxAttributeAnalyzer
                 logger.info("Initializing ONNX genderage attribute analyzer...")
-                self.attr_analyzer = OnnxAttributeAnalyzer()
+                self.attr_analyzer = OnnxAttributeAnalyzer(age_bias=self.AGE_BIAS)
             else:
                 logger.info("Initializing DeepFace attribute analyzer...")
                 self.attr_analyzer = FaceAttributeAnalyzer(
@@ -173,6 +173,12 @@ class GazeTrackingPipeline:
                     detector_backend=self.deepface_backend,
                     enforce_detection=False
                 )
+
+        # Живые счётчики для HUD на видео
+        self._unique_people = 0
+        self._attention_total_s = 0.0
+        self._dt = self.detect_stride / 25.0        # уточняется в process_video
+        self._min_person_samples = 7                # уточняется в process_video
 
         # Track data storage
         # Добавляем контейнер для атрибутов:
@@ -236,6 +242,9 @@ class GazeTrackingPipeline:
             width, height = height, width
 
         logger.info(f"Video info: {width}x{height}, {fps} FPS, {total_frames} frames")
+
+        self._dt = self.detect_stride / fps
+        self._min_person_samples = max(1, int(round(self.MIN_PERSON_SECONDS / self._dt)))
 
         # Prepare output video writer
         out_writer = None
@@ -366,45 +375,30 @@ class GazeTrackingPipeline:
 
             tracks = self.tracker.update(boxes, scores)
 
-            valid_tracks: List[STrack] = []
+            # ВАЖНО: снапшотим bbox сейчас — объекты треков живые, и к моменту
+            # pass 2 их bbox уже перезаписан последним кадром батча
+            valid_tracks: List[Tuple[STrack, np.ndarray]] = []
             n = 0
             for track in tracks:
-                x1, y1, x2, y2 = track.bbox.astype(int)
+                bbox = track.bbox.astype(int).copy()
+                x1, y1, x2, y2 = bbox
                 x1i, y1i = max(0, x1 - 20), max(0, y1 - 20)
                 x2i, y2i = min(fw, x2 + 20), min(fh, y2 + 20)
                 if x2i > x1i and y2i > y1i:
                     all_crops.append(batch[bi, :, y1i:y2i, x1i:x2i])
-                    valid_tracks.append(track)
+                    valid_tracks.append((track, bbox))
                     n += 1
             frame_tracks.append(valid_tracks)
             crop_counts.append(n)
 
         all_poses = self.head_pose_estimator.estimate_batch_gpu(all_crops) if all_crops else []
 
-        # Pass 2: distribute results, attributes, viz
+        # Pass 2: distribute results, attributes (pose-gated), viz
         pose_ptr = 0
         for bi, frame_idx in enumerate(frame_indices):
             valid_tracks = frame_tracks[bi]
             poses = all_poses[pose_ptr:pose_ptr + crop_counts[bi]]
             pose_ptr += crop_counts[bi]
-
-            # Attributes (age/gender) on stride, 1.5x window, CPU (модель лёгкая)
-            if self.enable_attributes and self.attr_analyzer is not None and valid_tracks:
-                crops_for_attr, tracks_for_attr = [], []
-                for track in valid_tracks:
-                    x1, y1, x2, y2 = track.bbox.astype(int)
-                    if min(x2 - x1, y2 - y1) < self.min_face_size:
-                        continue
-                    last_f = self.track_data[track.track_id]['attr']['last_attr_frame']
-                    if frame_idx - last_f >= self.attr_stride or last_f < 0:
-                        ax1, ay1, ax2, ay2 = self._attr_window((x1, y1, x2, y2), fh, fw)
-                        crop_np = batch[bi, :, ay1:ay2, ax1:ax2].permute(1, 2, 0).cpu().numpy()
-                        crops_for_attr.append(np.ascontiguousarray(crop_np))
-                        tracks_for_attr.append(track)
-                if crops_for_attr:
-                    analyzed = self.attr_analyzer.analyze_batch(crops_for_attr)
-                    for tr, res in zip(tracks_for_attr, analyzed):
-                        self._update_track_attributes(tr.track_id, frame_idx, res)
 
             # Visualization needs a CPU frame — rotate lazily (demo mode only)
             vis_frame = None
@@ -413,7 +407,9 @@ class GazeTrackingPipeline:
                 if self._rotate_code is not None:
                     vis_frame = cv2.rotate(vis_frame, self._rotate_code)
 
-            for (track, pose) in zip(valid_tracks, poses):
+            looking_now = 0
+            attr_crops, attr_tracks = [], []
+            for ((track, bbox), pose) in zip(valid_tracks, poses):
                 yaw, pitch, roll = pose
                 looking_at_camera = HeadPoseEstimator.is_looking_at_camera(
                     yaw, pitch, self.yaw_threshold, self.pitch_threshold
@@ -422,17 +418,42 @@ class GazeTrackingPipeline:
                 tdata['frames'].append(frame_idx)
                 tdata['poses'].append((yaw, pitch, roll))
                 tdata['looking_at_camera'].append(looking_at_camera)
-                tdata['boxes'].append(track.bbox)
+                tdata['boxes'].append(bbox)
+                if looking_at_camera:
+                    tdata['look_count'] = tdata.get('look_count', 0) + 1
+                    self._attention_total_s += self._dt
+                    looking_now += 1
+                if len(tdata['frames']) == self._min_person_samples:
+                    self._unique_people += 1
+
+                # Пол/возраст: только фронтальные крупные лица (углы уже известны)
+                if (self.enable_attributes and self.attr_analyzer is not None
+                        and abs(yaw) <= self.ATTR_MAX_YAW
+                        and abs(pitch) <= self.ATTR_MAX_PITCH):
+                    x1, y1, x2, y2 = bbox
+                    if min(x2 - x1, y2 - y1) >= self.ATTR_MIN_FACE:
+                        last_f = tdata['attr']['last_attr_frame']
+                        if frame_idx - last_f >= self.attr_stride or last_f < 0:
+                            ax1, ay1, ax2, ay2 = self._attr_window((x1, y1, x2, y2), fh, fw)
+                            crop_np = batch[bi, :, ay1:ay2, ax1:ax2].permute(1, 2, 0).cpu().numpy()
+                            attr_crops.append(np.ascontiguousarray(crop_np))
+                            attr_tracks.append(track)
 
                 if vis_frame is not None:
                     self._draw_track_info(
-                        frame=vis_frame, track=track,
-                        yaw=yaw, pitch=pitch, roll=roll,
+                        frame=vis_frame, track_id=track.track_id, bbox=bbox,
                         looking_at_camera=looking_at_camera,
-                        attrs=self._current_attrs_snapshot(track.track_id)
+                        attrs=self._current_attrs_snapshot(track.track_id),
+                        attention_s=tdata.get('look_count', 0) * self._dt
                     )
 
+            if attr_crops:
+                analyzed = self.attr_analyzer.analyze_batch(attr_crops)
+                for tr, res in zip(attr_tracks, analyzed):
+                    self._update_track_attributes(tr.track_id, frame_idx, res)
+
             if out_writer and vis_frame is not None:
+                self._draw_hud(vis_frame, len(valid_tracks), looking_now)
                 out_writer.write(vis_frame)
 
     def _process_frame_batch(
@@ -517,15 +538,18 @@ class GazeTrackingPipeline:
                 tdata['looking_at_camera'].append(looking_at_camera)
                 tdata['boxes'].append(track.bbox)
 
+                if looking_at_camera:
+                    tdata['look_count'] = tdata.get('look_count', 0) + 1
+                    self._attention_total_s += self._dt
+
                 if out_writer:
                     self._draw_track_info(
                         frame=frame,
-                        track=track,
-                        yaw=yaw,
-                        pitch=pitch,
-                        roll=roll,
+                        track_id=track.track_id,
+                        bbox=track.bbox,
                         looking_at_camera=looking_at_camera,
-                        attrs=self._current_attrs_snapshot(track.track_id)
+                        attrs=self._current_attrs_snapshot(track.track_id),
+                        attention_s=tdata.get('look_count', 0) * self._dt
                     )
 
             if out_writer:
@@ -566,9 +590,12 @@ class GazeTrackingPipeline:
         # age EMA
         attr['age_ema'] = self._ema_update(attr.get('age_ema'), res.get('age'))
 
-        # gender voting (по dominant_gender)
+        # gender voting: голос засчитывается только при уверенной модели,
+        # иначе пол мигает M<->F на пограничных кадрах
         dom_gender = res.get('gender', None) or res.get('dominant_gender', None)
-        if isinstance(dom_gender, str) and dom_gender in ('Man', 'Woman'):
+        conf = res.get('gender_conf', 1.0)
+        if (isinstance(dom_gender, str) and dom_gender in ('Man', 'Woman')
+                and conf >= self.GENDER_MIN_CONF):
             attr['gender_votes'][dom_gender] = attr['gender_votes'].get(dom_gender, 0) + 1
 
         # emotions EMA
@@ -594,56 +621,85 @@ class GazeTrackingPipeline:
             top_emotion, top_emotion_p = max(emo.items(), key=lambda x: x[1])
 
         return {
-            'age': f"{age:.0f}" if isinstance(age, (int, float)) else None,
+            'age': self._age_group(age),  # на видео показываем группу, не точное число
             'gender': gender_mode,
             'top_emotion': f"{top_emotion} ({top_emotion_p:.2f})" if top_emotion is not None else None
         }
 
+    # Палитра оверлея (BGR): яркий зелёный для "смотрит", оранжевый для
+    # "не смотрит" (красный на уличном видео читается плохо)
+    COLOR_LOOK = (80, 230, 60)
+    COLOR_IDLE = (0, 170, 255)
+    COLOR_PLATE = (35, 35, 35)
+    COLOR_TEXT = (255, 255, 255)
+
+    @staticmethod
+    def _draw_plate(frame, x, y, lines, font_scale, accent, pad=8):
+        """Тёмная плашка с цветной полосой слева и белым текстом; (x, y) — низ"""
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        thick = 2
+        sizes = [cv2.getTextSize(t, font, font_scale, thick)[0] for t in lines]
+        w = max(s[0] for s in sizes) + pad * 2 + 8
+        line_h = max(s[1] for s in sizes) + 10
+        h = line_h * len(lines) + pad
+        fh, fw = frame.shape[:2]
+        x = int(np.clip(x, 0, fw - w - 1))
+        y_top = int(np.clip(y - h, 0, fh - h - 1))
+        cv2.rectangle(frame, (x, y_top), (x + w, y_top + h), GazeTrackingPipeline.COLOR_PLATE, -1)
+        cv2.rectangle(frame, (x, y_top), (x + 6, y_top + h), accent, -1)
+        ty = y_top + pad
+        for t, s in zip(lines, sizes):
+            ty += s[1] + 5
+            cv2.putText(frame, t, (x + pad + 8, ty), font, font_scale,
+                        GazeTrackingPipeline.COLOR_TEXT, thick, cv2.LINE_AA)
+        return y_top
+
     def _draw_track_info(
         self,
         frame: np.ndarray,
-        track: STrack,
-        yaw: float,
-        pitch: float,
-        roll: float,
+        track_id: int,
+        bbox: np.ndarray,
         looking_at_camera: bool,
-        attrs: Optional[Dict[str, Optional[str]]] = None
+        attrs: Optional[Dict[str, Optional[str]]] = None,
+        attention_s: float = 0.0
     ):
-        """Draw tracking, pose, and attributes on frame"""
-        x1, y1, x2, y2 = track.bbox.astype(int)
+        """Крупная читаемая разметка: рамка, кто это и сколько секунд смотрел"""
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        color = self.COLOR_LOOK if looking_at_camera else self.COLOR_IDLE
+        scale = max(0.7, frame.shape[1] / 950.0)
 
-        # Color based on gaze direction
-        color = (0, 255, 0) if looking_at_camera else (0, 0, 255)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color,
+                      4 if looking_at_camera else 2)
 
-        # Draw bounding box
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        # Строка 1: кто (пол + возрастная группа), строка 2: внимание
+        who = []
+        if attrs and attrs.get('gender'):
+            who.append('M' if attrs['gender'] == 'Man' else 'F')
+        if attrs and attrs.get('age'):
+            who.append(str(attrs['age']))
+        lines = [' '.join(who) if who else f"#{track_id}"]
+        if looking_at_camera:
+            lines.append(f"LOOKING {attention_s:.1f}s")
+        elif attention_s > 0:
+            lines.append(f"SAW {attention_s:.1f}s")
+        self._draw_plate(frame, x1 - 3, y1 - 6, lines, scale * 0.75, color)
 
-        # Draw track ID
-        label = f"ID: {track.track_id}"
-        cv2.putText(frame, label, (x1, max(0, y1 - 10)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-        # Pose
-        pose_text = f"Y:{yaw:.1f} P:{pitch:.1f}"
-        cv2.putText(frame, pose_text, (x1, y2 + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
-
-        # Attributes line
-        if attrs:
-            parts = []
-            if attrs.get('gender'):
-                parts.append('M' if attrs['gender'] == 'Man' else 'F')
-            if attrs.get('age'):
-                parts.append(f"{attrs['age']}y")
-            if attrs.get('top_emotion'):
-                parts.append(attrs['top_emotion'])
-            if parts:
-                cv2.putText(frame, " | ".join(parts), (x1, y2 + 38),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 2)
-
-        # Draw head pose axis
-        center = ((x1 + x2) // 2, (y1 + y2) // 2)
-        HeadPoseEstimator.draw_axis_custom(frame, yaw, pitch, roll, center, size=50)
+    def _draw_hud(self, frame: np.ndarray, in_frame: int, looking_now: int):
+        """Сводка в шапке кадра: людей в кадре / смотрят / всего / внимание"""
+        scale = max(0.75, frame.shape[1] / 900.0)
+        text = (f"IN FRAME {in_frame}   LOOKING {looking_now}   "
+                f"PEOPLE TOTAL {self._unique_people}   "
+                f"ATTENTION {self._attention_total_s:.1f}s")
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), _ = cv2.getTextSize(text, font, scale, 2)
+        h = th + 26
+        overlay = frame[0:h, :].copy()
+        cv2.rectangle(frame, (0, 0), (frame.shape[1], h), (25, 25, 25), -1)
+        cv2.addWeighted(overlay, 0.25, frame[0:h, :], 0.75, 0, frame[0:h, :])
+        accent = self.COLOR_LOOK if looking_now else (160, 160, 160)
+        cv2.rectangle(frame, (0, h - 4), (frame.shape[1], h), accent, -1)
+        cv2.putText(frame, text, (14, th + 12), font, scale,
+                    self.COLOR_TEXT, 2, cv2.LINE_AA)
 
     def _calculate_metrics(
         self,
@@ -718,6 +774,16 @@ class GazeTrackingPipeline:
 
     AGE_GROUPS = ((0, 17, '<18'), (18, 24, '18-24'), (25, 34, '25-34'),
                   (35, 44, '35-44'), (45, 54, '45-54'), (55, 200, '55+'))
+
+    # Гейт качества для замеров пола/возраста: только фронтальные крупные лица
+    # (профильные и смазанные систематически завышают возраст и дёргают пол)
+    ATTR_MAX_YAW = 35.0
+    ATTR_MAX_PITCH = 25.0
+    ATTR_MIN_FACE = 64      # мин. сторона лица для замера атрибутов (px)
+    GENDER_MIN_CONF = 0.65  # минимальная уверенность модели, чтобы голос засчитался
+    # Калибровка возраста: с гейтом по фронтальности остаточная систематика
+    # +5..+7 лет на записях сумок (замерено по ground truth 2026-08-29)
+    AGE_BIAS = -5.0
 
     MIN_PERSON_SECONDS = 0.5    # короче — считаем шумом (brief_detections)
     MIN_GLANCE_SECONDS = 0.2    # порог "взглянул"
@@ -867,7 +933,7 @@ def main():
 
     # NEW: attributes args
     parser.add_argument('--no-attrs', action='store_true', help='Disable DeepFace attributes')
-    parser.add_argument('--attr-stride', type=int, default=6, help='Frames between DeepFace evaluations per track')
+    parser.add_argument('--attr-stride', type=int, default=4, help='Frames between DeepFace evaluations per track')
     parser.add_argument('--attr-alpha', type=float, default=0.5, help='EMA smoothing alpha for attributes [0..1]')
     parser.add_argument('--min-face', type=int, default=80, help='Minimal face crop size (pixels)')
     parser.add_argument('--df-backend', default='skip', help='DeepFace detector backend (use "skip")')

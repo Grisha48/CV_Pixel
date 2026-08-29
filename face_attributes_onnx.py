@@ -21,8 +21,13 @@ class OnnxAttributeAnalyzer:
     RGB, без нормализации (mean=0, std=1).
     """
 
-    def __init__(self, model_path: Optional[str] = None, **_ignored):
+    def __init__(self, model_path: Optional[str] = None, age_bias: float = 0.0, **_ignored):
+        """
+        age_bias: аддитивная калибровка возраста (модель систематически
+        завышает на нашей фишай-камере; поправка меряется по ground truth)
+        """
         import onnxruntime as ort
+        self.age_bias = float(age_bias)
 
         if model_path is None:
             model_path = str(Path(__file__).resolve().parent / 'models' / 'genderage.onnx')
@@ -65,12 +70,16 @@ class OnnxAttributeAnalyzer:
             return None
         pred = self.session.run(self.output_names, {self.input_name: blob})[0][0]
         # pred: [female_score, male_score, age/100]
-        gender = 'Man' if int(np.argmax(pred[:2])) == 1 else 'Woman'
-        age = float(pred[2]) * 100.0
+        g = np.asarray(pred[:2], dtype=np.float64)
+        g = np.exp(g - g.max())
+        g /= g.sum()  # softmax -> вероятности
+        gender = 'Man' if int(np.argmax(g)) == 1 else 'Woman'
+        age = float(pred[2]) * 100.0 + self.age_bias
         return {
             'age': age,
             'gender': gender,
-            'gender_scores': {'Woman': float(pred[0]), 'Man': float(pred[1])},
+            'gender_conf': float(g.max()),
+            'gender_scores': {'Woman': float(g[0]), 'Man': float(g[1])},
             'dominant_emotion': None,
             'emotion_scores': {}
         }
