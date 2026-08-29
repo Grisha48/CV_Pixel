@@ -107,6 +107,8 @@ class GazeTrackingPipeline:
             180: cv2.ROTATE_180,
             270: cv2.ROTATE_90_COUNTERCLOCKWISE
         }[rotate]
+        # torch.rot90 k equivalent (np/torch rot90 k=1 is counter-clockwise)
+        self._torch_rot_k = {0: 0, 90: 3, 180: 2, 270: 1}[rotate]
 
         self.enable_attributes = enable_attributes
         self.attr_stride = max(1, int(attr_stride))
@@ -119,6 +121,8 @@ class GazeTrackingPipeline:
             logger.warning("CUDA not available, falling back to CPU")
             self.device = 'cpu'
         else:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
             logger.info(f"Using device: {self.device}")
             if self.device == 'cuda':
                 logger.info(f"GPU: {torch.cuda.get_device_name()}")
@@ -133,10 +137,14 @@ class GazeTrackingPipeline:
         )
 
         logger.info("Initializing tracker...")
+        # Параметры подобраны на реальных записях сумок (A/B, 2026-08-29):
+        # камера трясётся — Калман-экстраполяция вредит, мягкий IoU-гейт и
+        # длинный буфер дают вдвое меньше фрагментации ID.
         self.tracker = ByteTracker(
             track_thresh=0.5,
-            track_buffer=30,
-            match_thresh=0.8
+            track_buffer=60,
+            match_thresh=0.9,
+            use_kalman=False
         )
 
         logger.info("Initializing head pose estimator...")
@@ -234,20 +242,27 @@ class GazeTrackingPipeline:
 
         progress_bar = tqdm(total=total_frames or None, desc="Processing frames") if show_progress else None
 
+        # Fast path: rotation + all model preprocessing happen on the GPU;
+        # frames are read unrotated. CPU path rotates each frame here.
+        use_fast = self.device == 'cuda'
+
         frame_idx = 0
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
 
-            if self._rotate_code is not None:
+            if not use_fast and self._rotate_code is not None:
                 frame = cv2.rotate(frame, self._rotate_code)
 
             frame_buffer.append(frame)
             frame_indices.append(frame_idx)
 
             if len(frame_buffer) >= self.batch_size:
-                self._process_frame_batch(frame_buffer, frame_indices, out_writer)
+                if use_fast:
+                    self._process_frame_batch_fast(frame_buffer, frame_indices, out_writer)
+                else:
+                    self._process_frame_batch(frame_buffer, frame_indices, out_writer)
                 frame_buffer = []
                 frame_indices = []
 
@@ -258,7 +273,10 @@ class GazeTrackingPipeline:
 
         # Flush the tail batch (frame count from the container can't be trusted)
         if frame_buffer:
-            self._process_frame_batch(frame_buffer, frame_indices, out_writer)
+            if use_fast:
+                self._process_frame_batch_fast(frame_buffer, frame_indices, out_writer)
+            else:
+                self._process_frame_batch(frame_buffer, frame_indices, out_writer)
 
         total_frames = frame_idx
 
@@ -280,6 +298,123 @@ class GazeTrackingPipeline:
         logger.info(f"Processing FPS: {metrics.processing_fps:.2f}")
 
         return metrics
+
+    @staticmethod
+    def _attr_window(bbox, frame_h: int, frame_w: int):
+        """insightface-style genderage window: square of 1.5x the face box"""
+        x1, y1, x2, y2 = bbox
+        w, h = x2 - x1, y2 - y1
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        half = max(w, h) * 1.5 / 2
+        ax1 = max(0, int(cx - half))
+        ay1 = max(0, int(cy - half))
+        ax2 = min(frame_w, int(cx + half))
+        ay2 = min(frame_h, int(cy + half))
+        return ax1, ay1, ax2, ay2
+
+    def _process_frame_batch_fast(
+        self,
+        frames: List[np.ndarray],
+        frame_indices: List[int],
+        out_writer: Optional[cv2.VideoWriter] = None
+    ):
+        """
+        GPU-frontend batch processing: frames are uploaded once as a uint8
+        tensor; rotation, detector preprocessing and pose preprocessing all
+        run on the GPU. Per-frame CPU work is only decode + tracker update.
+        """
+        batch = torch.from_numpy(np.stack(frames)).to('cuda', non_blocking=True)
+        batch = batch.permute(0, 3, 1, 2)  # B,C,H,W uint8 BGR
+        if self._torch_rot_k:
+            batch = torch.rot90(batch, self._torch_rot_k, dims=(2, 3))
+        batch = batch.contiguous()
+        _, _, fh, fw = batch.shape
+
+        detections = self.face_detector.detect_tensor(batch)
+
+        # Pass 1: tracker per frame (sequential, cheap) + collect ALL pose crops
+        # across the batch so the pose network runs once per batch, not per frame.
+        frame_tracks: List[List[STrack]] = []
+        all_crops = []
+        crop_counts = []
+        for bi, frame_dets in enumerate(detections):
+            if frame_dets:
+                boxes = np.array([[x1, y1, x2, y2] for x1, y1, x2, y2, _ in frame_dets])
+                scores = np.array([conf for *_, conf in frame_dets])
+            else:
+                boxes = np.empty((0, 4))
+                scores = np.empty((0,))
+
+            tracks = self.tracker.update(boxes, scores)
+
+            valid_tracks: List[STrack] = []
+            n = 0
+            for track in tracks:
+                x1, y1, x2, y2 = track.bbox.astype(int)
+                x1i, y1i = max(0, x1 - 20), max(0, y1 - 20)
+                x2i, y2i = min(fw, x2 + 20), min(fh, y2 + 20)
+                if x2i > x1i and y2i > y1i:
+                    all_crops.append(batch[bi, :, y1i:y2i, x1i:x2i])
+                    valid_tracks.append(track)
+                    n += 1
+            frame_tracks.append(valid_tracks)
+            crop_counts.append(n)
+
+        all_poses = self.head_pose_estimator.estimate_batch_gpu(all_crops) if all_crops else []
+
+        # Pass 2: distribute results, attributes, viz
+        pose_ptr = 0
+        for bi, frame_idx in enumerate(frame_indices):
+            valid_tracks = frame_tracks[bi]
+            poses = all_poses[pose_ptr:pose_ptr + crop_counts[bi]]
+            pose_ptr += crop_counts[bi]
+
+            # Attributes (age/gender) on stride, 1.5x window, CPU (модель лёгкая)
+            if self.enable_attributes and self.attr_analyzer is not None and valid_tracks:
+                crops_for_attr, tracks_for_attr = [], []
+                for track in valid_tracks:
+                    x1, y1, x2, y2 = track.bbox.astype(int)
+                    if min(x2 - x1, y2 - y1) < self.min_face_size:
+                        continue
+                    last_f = self.track_data[track.track_id]['attr']['last_attr_frame']
+                    if frame_idx - last_f >= self.attr_stride or last_f < 0:
+                        ax1, ay1, ax2, ay2 = self._attr_window((x1, y1, x2, y2), fh, fw)
+                        crop_np = batch[bi, :, ay1:ay2, ax1:ax2].permute(1, 2, 0).cpu().numpy()
+                        crops_for_attr.append(np.ascontiguousarray(crop_np))
+                        tracks_for_attr.append(track)
+                if crops_for_attr:
+                    analyzed = self.attr_analyzer.analyze_batch(crops_for_attr)
+                    for tr, res in zip(tracks_for_attr, analyzed):
+                        self._update_track_attributes(tr.track_id, frame_idx, res)
+
+            # Visualization needs a CPU frame — rotate lazily (demo mode only)
+            vis_frame = None
+            if out_writer:
+                vis_frame = frames[bi]
+                if self._rotate_code is not None:
+                    vis_frame = cv2.rotate(vis_frame, self._rotate_code)
+
+            for (track, pose) in zip(valid_tracks, poses):
+                yaw, pitch, roll = pose
+                looking_at_camera = HeadPoseEstimator.is_looking_at_camera(
+                    yaw, pitch, self.yaw_threshold, self.pitch_threshold
+                )
+                tdata = self.track_data[track.track_id]
+                tdata['frames'].append(frame_idx)
+                tdata['poses'].append((yaw, pitch, roll))
+                tdata['looking_at_camera'].append(looking_at_camera)
+                tdata['boxes'].append(track.bbox)
+
+                if vis_frame is not None:
+                    self._draw_track_info(
+                        frame=vis_frame, track=track,
+                        yaw=yaw, pitch=pitch, roll=roll,
+                        looking_at_camera=looking_at_camera,
+                        attrs=self._current_attrs_snapshot(track.track_id)
+                    )
+
+            if out_writer and vis_frame is not None:
+                out_writer.write(vis_frame)
 
     def _process_frame_batch(
         self,
@@ -340,7 +475,9 @@ class GazeTrackingPipeline:
                         continue  # слишком маленькое лицо — пропускаем
                     last_f = self.track_data[track.track_id]['attr']['last_attr_frame']
                     if frame_idx - last_f >= self.attr_stride or last_f < 0:
-                        crops_for_attr.append(crop)
+                        ax1, ay1, ax2, ay2 = self._attr_window(
+                            track.bbox, frame.shape[0], frame.shape[1])
+                        crops_for_attr.append(frame[ay1:ay2, ax1:ax2])
                         tracks_for_attr.append(track)
 
                 if crops_for_attr:

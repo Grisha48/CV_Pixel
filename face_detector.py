@@ -169,6 +169,58 @@ class FaceDetector:
         _ = self.detect(dummy)
         logger.info("✓ Warmup complete")
 
+    @torch.no_grad()
+    def detect_tensor(self, batch_u8_bgr, max_det: int = 64):
+        """
+        GPU-frontend batch detection: preprocessing (RGB, resize, pad, /255)
+        runs on the GPU, no per-frame CPU work.
+
+        Args:
+            batch_u8_bgr: (B, 3, H, W) uint8 BGR tensor on the model's device,
+                          full-resolution, already rotated upright
+            max_det: max detections per frame
+
+        Returns:
+            List (per frame) of (x1, y1, x2, y2, conf) in full-resolution coords
+        """
+        try:
+            from ultralytics.utils.nms import non_max_suppression
+        except ImportError:  # older ultralytics
+            from ultralytics.utils.ops import non_max_suppression
+        import torch.nn.functional as F
+
+        B, _, H, W = batch_u8_bgr.shape
+        scale = 640.0 / max(H, W)
+        nh, nw = int(round(H * scale)), int(round(W * scale))
+
+        t = batch_u8_bgr[:, [2, 1, 0]].float().div_(255.0)
+        t = F.interpolate(t, size=(nh, nw), mode='bilinear', align_corners=False)
+        # pad bottom/right to a multiple of 32 so the box mapping stays trivial
+        ph = (32 - nh % 32) % 32
+        pw = (32 - nw % 32) % 32
+        if ph or pw:
+            t = F.pad(t, (0, pw, 0, ph), value=0.447)
+
+        raw = self.model.model  # underlying (fused) DetectionModel
+        preds = raw(t)
+        dets = non_max_suppression(
+            preds, conf_thres=self.conf_threshold, iou_thres=0.45, max_det=max_det)
+
+        out = []
+        for d in dets:
+            if d is None or len(d) == 0:
+                out.append([])
+                continue
+            d = d.float().cpu().numpy()
+            boxes = d[:, :4] / scale
+            boxes[:, 0::2] = boxes[:, 0::2].clip(0, W - 1)
+            boxes[:, 1::2] = boxes[:, 1::2].clip(0, H - 1)
+            out.append([
+                (int(b[0]), int(b[1]), int(b[2]), int(b[3]), float(c))
+                for b, c in zip(boxes, d[:, 4]) if b[2] > b[0] and b[3] > b[1]
+            ])
+        return out
+
     def detect(
         self,
         frame: np.ndarray,

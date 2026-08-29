@@ -52,10 +52,13 @@ class HeadPoseEstimator:
         try:
             # The official model expects BGR image and returns pitch, yaw, roll
             pitch, yaw, roll = self.model.predict(face_img)
-            
-            # Return in our standard order: yaw, pitch, roll
-            return float(yaw), float(pitch), float(roll)
-            
+
+            # predict() returns 1-element arrays; np.asarray().ravel()[0]
+            # stays compatible with numpy 2.x scalar-conversion rules
+            return (float(np.asarray(yaw).ravel()[0]),
+                    float(np.asarray(pitch).ravel()[0]),
+                    float(np.asarray(roll).ravel()[0]))
+
         except Exception as e:
             logger.warning(f"Pose estimation failed: {e}, returning zeros")
             return 0.0, 0.0, 0.0
@@ -80,6 +83,47 @@ class HeadPoseEstimator:
         except Exception as e:
             logger.warning(f"Batched pose estimation failed ({e}), falling back to per-image")
             return [self.estimate_pose(img) for img in face_imgs]
+
+    @torch.no_grad()
+    def estimate_batch_gpu(self, crops_u8_bgr: List["torch.Tensor"]) -> List[Tuple[float, float, float]]:
+        """
+        Head pose from GPU-resident crops: (3, h, w) uint8 BGR tensor slices.
+        Replicates the package preprocessing (short-side resize + center crop
+        to 224, ImageNet normalization) entirely on the GPU.
+        """
+        import torch.nn.functional as F
+        from sixdrepnet import utils as sixd_utils
+
+        if not crops_u8_bgr:
+            return []
+
+        net = self.model.model
+        device = next(net.parameters()).device
+        if not hasattr(self, '_norm_mean'):
+            self._norm_mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(3, 1, 1)
+            self._norm_std = torch.tensor([0.229, 0.224, 0.225], device=device).view(3, 1, 1)
+
+        prepped, idxs = [], []
+        for i, c in enumerate(crops_u8_bgr):
+            if c is None or c.numel() == 0 or c.shape[1] < 8 or c.shape[2] < 8:
+                continue
+            _, h, w = c.shape
+            side = min(h, w)
+            y0, x0 = (h - side) // 2, (w - side) // 2
+            sq = c[[2, 1, 0], y0:y0 + side, x0:x0 + side].float().div_(255.0)
+            sq = F.interpolate(sq.unsqueeze(0), size=(224, 224),
+                               mode='bilinear', align_corners=False)[0]
+            prepped.append((sq - self._norm_mean) / self._norm_std)
+            idxs.append(i)
+
+        out = [(0.0, 0.0, 0.0)] * len(crops_u8_bgr)
+        if prepped:
+            rot = net(torch.stack(prepped))
+            euler = sixd_utils.compute_euler_angles_from_rotation_matrices(rot) * 180.0 / np.pi
+            e = euler.cpu().numpy()
+            for j, i in enumerate(idxs):
+                out[i] = (float(e[j, 1]), float(e[j, 0]), float(e[j, 2]))  # yaw, pitch, roll
+        return out
 
     def _estimate_batch_fast(self, face_imgs: List[np.ndarray]) -> List[Tuple[float, float, float]]:
         """Single forward pass for all crops via sixdrepnet internals"""
