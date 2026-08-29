@@ -21,3 +21,8 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+annotated_videos/
+*.mp4
+*.h264
+output/
+__pycache__/
