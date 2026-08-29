@@ -20,7 +20,8 @@ class HeadPoseEstimator:
     def __init__(
         self,
         device: str = 'cuda',
-        img_size: int = 224
+        img_size: int = 224,
+        fp16: bool = True
     ):
         """
         Initialize head pose estimator
@@ -31,6 +32,7 @@ class HeadPoseEstimator:
         """
         self.device = device if torch.cuda.is_available() else 'cpu'
         self.img_size = img_size
+        self.fp16 = fp16 and self.device == 'cuda'
         
         # Initialize official SixDRepNet model
         # Weights are automatically downloaded
@@ -118,7 +120,9 @@ class HeadPoseEstimator:
 
         out = [(0.0, 0.0, 0.0)] * len(crops_u8_bgr)
         if prepped:
-            rot = net(torch.stack(prepped))
+            with torch.autocast('cuda', dtype=torch.float16, enabled=self.fp16):
+                rot = net(torch.stack(prepped))
+            rot = rot.float()
             euler = sixd_utils.compute_euler_angles_from_rotation_matrices(rot) * 180.0 / np.pi
             e = euler.cpu().numpy()
             for j, i in enumerate(idxs):

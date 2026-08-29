@@ -77,7 +77,8 @@ class GazeTrackingPipeline:
         min_face_size: int = 80,            # минимальный размер кропа (min(h, w))
         deepface_backend: str = 'skip',     # 'skip' т.к. кропы уже готовы
         rotate: int = 0,                    # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
-        attrs_backend: str = 'onnx'         # 'onnx' (genderage, быстрый) | 'deepface' (age/gender/emotion, тяжёлый)
+        attrs_backend: str = 'onnx',        # 'onnx' (genderage, быстрый) | 'deepface' (age/gender/emotion, тяжёлый)
+        detect_stride: int = 2              # обрабатывать каждый N-й кадр (пропущенные не декодируются)
     ):
         """
         Initialize gaze tracking pipeline
@@ -110,6 +111,8 @@ class GazeTrackingPipeline:
         # torch.rot90 k equivalent (np/torch rot90 k=1 is counter-clockwise)
         self._torch_rot_k = {0: 0, 90: 3, 180: 2, 270: 1}[rotate]
 
+        self.detect_stride = max(1, int(detect_stride))
+
         self.enable_attributes = enable_attributes
         self.attr_stride = max(1, int(attr_stride))
         self.attr_smooth_alpha = float(attr_smooth_alpha)
@@ -140,10 +143,14 @@ class GazeTrackingPipeline:
         # Параметры подобраны на реальных записях сумок (A/B, 2026-08-29):
         # камера трясётся — Калман-экстраполяция вредит, мягкий IoU-гейт и
         # длинный буфер дают вдвое меньше фрагментации ID.
+        # track_buffer подобран как 2.4 с реального времени (60 кадров @25fps);
+        # при прореженной детекции пересчитывается в обработанные кадры.
+        # match_thresh мягче при stride>1: лица сдвигаются сильнее между
+        # обрабатываемыми кадрами.
         self.tracker = ByteTracker(
             track_thresh=0.5,
-            track_buffer=60,
-            match_thresh=0.9,
+            track_buffer=max(15, 60 // self.detect_stride),
+            match_thresh=0.9 if self.detect_stride == 1 else 0.95,
             use_kalman=False
         )
 
@@ -234,7 +241,8 @@ class GazeTrackingPipeline:
         out_writer = None
         if save_visualization:
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out_writer = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            out_writer = cv2.VideoWriter(
+                output_path, fourcc, fps / self.detect_stride, (width, height))
 
         # Process frames
         frame_buffer = []
@@ -248,6 +256,17 @@ class GazeTrackingPipeline:
 
         frame_idx = 0
         while True:
+            # Пропускаемые кадры только захватываем (grab) — без декодирования
+            # в BGR это в разы дешевле; frame_idx всегда считает РЕАЛЬНЫЕ кадры,
+            # так что все тайминги в метриках остаются честными.
+            if frame_idx % self.detect_stride != 0:
+                if not cap.grab():
+                    break
+                if progress_bar is not None:
+                    progress_bar.update(1)
+                frame_idx += 1
+                continue
+
             ret, frame = cap.read()
             if not ret:
                 break
@@ -668,7 +687,7 @@ class GazeTrackingPipeline:
                 track_id=track_id,
                 total_frames=total_track_frames,
                 frames_looking_at_camera=frames_looking,
-                time_looking_at_camera=frames_looking / fps if fps > 0 else 0.0,
+                time_looking_at_camera=frames_looking * self.detect_stride / fps if fps > 0 else 0.0,
                 percentage_looking_at_camera=(frames_looking / total_track_frames) * 100 if total_track_frames > 0 else 0.0,
                 first_frame=int(min(data['frames'])),
                 last_frame=int(max(data['frames'])),
@@ -695,11 +714,138 @@ class GazeTrackingPipeline:
             tracks=track_metrics
         )
 
+    # ------------------------- Бизнес-отчёт (v2) -------------------------
+
+    AGE_GROUPS = ((0, 17, '<18'), (18, 24, '18-24'), (25, 34, '25-34'),
+                  (35, 44, '35-44'), (45, 54, '45-54'), (55, 200, '55+'))
+
+    MIN_PERSON_SECONDS = 0.5    # короче — считаем шумом (brief_detections)
+    MIN_GLANCE_SECONDS = 0.2    # порог "взглянул"
+    MIN_ENGAGED_SECONDS = 1.0   # порог "вовлечён"
+    MIN_GENDER_VOTES = 2        # минимум измерений для вердикта по полу
+    MIN_GENDER_CONF = 0.6       # доля голосов за победивший пол
+
+    @staticmethod
+    def _smooth_bool(seq: List[bool]) -> List[bool]:
+        """Медиана по окну 3 — убирает мерцание вокруг порога углов"""
+        if len(seq) < 3:
+            return list(seq)
+        out = [seq[0]]
+        for i in range(1, len(seq) - 1):
+            out.append((seq[i - 1] + seq[i] + seq[i + 1]) >= 2)
+        out.append(seq[-1])
+        return out
+
+    @classmethod
+    def _age_group(cls, age: Optional[float]) -> Optional[str]:
+        if age is None:
+            return None
+        for lo, hi, name in cls.AGE_GROUPS:
+            if lo <= age <= hi:
+                return name
+        return None
+
+    def build_report(self, metrics: VideoMetrics) -> Dict[str, Any]:
+        """Отчёт по аудитории: сколько людей, кто и сколько секунд смотрел."""
+        fps = metrics.fps or 25.0
+        dt = self.detect_stride / fps  # секунд на один обработанный кадр
+
+        people = []
+        brief = 0
+        for tid, d in self.track_data.items():
+            n_samples = len(d['frames'])
+            if n_samples == 0:
+                continue
+            time_in_frame = n_samples * dt
+            if time_in_frame < self.MIN_PERSON_SECONDS:
+                brief += 1
+                continue
+
+            look = self._smooth_bool([bool(x) for x in d['looking_at_camera']])
+            attention_s = sum(look) * dt
+
+            # самый длинный непрерывный взгляд
+            best_run = run = 0
+            for v in look:
+                run = run + 1 if v else 0
+                best_run = max(best_run, run)
+
+            attr = d.get('attr', {})
+            gv = attr.get('gender_votes', {})
+            votes = gv.get('Man', 0) + gv.get('Woman', 0)
+            gender = None
+            if votes >= self.MIN_GENDER_VOTES:
+                top, cnt = max(gv.items(), key=lambda x: x[1])
+                if cnt / votes >= self.MIN_GENDER_CONF:
+                    gender = 'male' if top == 'Man' else 'female'
+
+            age = attr.get('age_ema')
+            poses = np.array(d['poses']) if d['poses'] else np.zeros((0, 3))
+
+            people.append({
+                'person_id': tid,
+                'appeared_at_s': round(min(d['frames']) / fps, 2),
+                'left_at_s': round(max(d['frames']) / fps, 2),
+                'time_in_frame_s': round(time_in_frame, 2),
+                'attention_s': round(attention_s, 2),
+                'attention_share_pct': round(100 * attention_s / time_in_frame, 1),
+                'max_continuous_look_s': round(best_run * dt, 2),
+                'gender': gender,
+                'age': round(float(age)) if age is not None else None,
+                'age_group': self._age_group(age),
+                'avg_yaw_deg': round(float(poses[:, 0].mean()), 1) if len(poses) else None,
+                'avg_pitch_deg': round(float(poses[:, 1].mean()), 1) if len(poses) else None,
+            })
+
+        people.sort(key=lambda p: -p['attention_s'])
+
+        viewers = [p for p in people if p['attention_s'] >= self.MIN_GLANCE_SECONDS]
+        engaged = [p for p in people if p['attention_s'] >= self.MIN_ENGAGED_SECONDS]
+        total_attention = sum(p['attention_s'] for p in people)
+
+        by_gender = {'male': 0, 'female': 0, 'unknown': 0}
+        by_age: Dict[str, int] = {}
+        for p in people:
+            by_gender[p['gender'] or 'unknown'] += 1
+            if p['age_group']:
+                by_age[p['age_group']] = by_age.get(p['age_group'], 0) + 1
+
+        duration_s = metrics.total_frames / fps if fps else 0.0
+        return {
+            'video': {
+                'file': metrics.input_file,
+                'duration_s': round(duration_s, 1),
+                'camera_fps': round(fps, 2),
+                'frames': metrics.total_frames,
+                'detect_stride': self.detect_stride,
+            },
+            'processing': {
+                'time_s': round(metrics.processing_time, 2),
+                'fps': round(metrics.processing_fps, 1),
+                'realtime_factor': round(metrics.processing_fps / fps, 1) if fps else None,
+            },
+            'audience': {
+                'unique_people': len(people),
+                'brief_detections_filtered': brief,
+                'viewers': len(viewers),
+                'engaged_viewers_1s_plus': len(engaged),
+                'view_rate_pct': round(100 * len(viewers) / len(people), 1) if people else 0.0,
+                'total_attention_s': round(total_attention, 1),
+                'avg_attention_per_viewer_s': round(
+                    sum(p['attention_s'] for p in viewers) / len(viewers), 2) if viewers else 0.0,
+                'attention_s_per_minute': round(total_attention / (duration_s / 60), 2) if duration_s else 0.0,
+                'by_gender': by_gender,
+                'by_age_group': dict(sorted(by_age.items())),
+            },
+            'people': people,
+        }
+
     def save_metrics(self, metrics: VideoMetrics, output_path: str):
-        """Save metrics to JSON file"""
+        """Save audience report (v2) to JSON file"""
+        report = self.build_report(metrics)
         with open(output_path, 'w') as f:
-            json.dump(asdict(metrics), f, indent=2, default=str)
-        logger.info(f"Metrics saved to {output_path}")
+            json.dump(report, f, indent=2, ensure_ascii=False, default=str)
+        logger.info(f"Report saved to {output_path}")
 
 
 def main():
@@ -731,6 +877,8 @@ def main():
     parser.add_argument('--no-viz', action='store_true', help='Skip visualization')
     parser.add_argument('--rotate', type=int, default=0, choices=[0, 90, 180, 270],
                         help='Rotate frames clockwise before processing (bag cameras are mounted sideways)')
+    parser.add_argument('--detect-stride', type=int, default=2,
+                        help='Process every N-th frame (skipped frames are not even decoded)')
 
     args = parser.parse_args()
 
@@ -747,7 +895,8 @@ def main():
         min_face_size=args.min_face,
         deepface_backend=args.df_backend,
         rotate=args.rotate,
-        attrs_backend=args.attrs_backend
+        attrs_backend=args.attrs_backend,
+        detect_stride=args.detect_stride
     )
 
     # Process video

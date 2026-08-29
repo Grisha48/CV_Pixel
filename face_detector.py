@@ -51,6 +51,7 @@ class FaceDetector:
         conf_threshold: float = 0.5,
         device: str = 'cuda',
         model_path: Optional[str] = None,
+        fp16: bool = True,
         **kwargs
     ):
         """
@@ -66,6 +67,7 @@ class FaceDetector:
         self.conf_threshold = conf_threshold
         self.device = device
         self.model_path = model_path
+        self.fp16 = fp16 and device == 'cuda'
 
         if model_path is None:
             # Validate model name for auto-download
@@ -202,7 +204,11 @@ class FaceDetector:
             t = F.pad(t, (0, pw, 0, ph), value=0.447)
 
         raw = self.model.model  # underlying (fused) DetectionModel
-        preds = raw(t)
+        with torch.autocast('cuda', dtype=torch.float16, enabled=self.fp16):
+            preds = raw(t)
+        if isinstance(preds, (list, tuple)):
+            preds = preds[0]
+        preds = preds.float()
         dets = non_max_suppression(
             preds, conf_thres=self.conf_threshold, iou_thres=0.45, max_det=max_det)
 
