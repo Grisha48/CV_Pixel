@@ -76,7 +76,8 @@ class GazeTrackingPipeline:
         attr_smooth_alpha: float = 0.5,     # EMA сглаживание
         min_face_size: int = 80,            # минимальный размер кропа (min(h, w))
         deepface_backend: str = 'skip',     # 'skip' т.к. кропы уже готовы
-        rotate: int = 0                     # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
+        rotate: int = 0,                    # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
+        attrs_backend: str = 'onnx'         # 'onnx' (genderage, быстрый) | 'deepface' (age/gender/emotion, тяжёлый)
     ):
         """
         Initialize gaze tracking pipeline
@@ -143,15 +144,20 @@ class GazeTrackingPipeline:
             device=self.device
         )
 
-        # NEW: DeepFace attributes
-        self.attr_analyzer: Optional[FaceAttributeAnalyzer] = None
+        # Attribute analyzer: ONNX genderage (fast, age+gender) or DeepFace (adds emotion)
+        self.attr_analyzer = None
         if self.enable_attributes:
-            logger.info("Initializing DeepFace attribute analyzer...")
-            self.attr_analyzer = FaceAttributeAnalyzer(
-                actions=('age', 'gender', 'emotion'),
-                detector_backend=self.deepface_backend,
-                enforce_detection=False
-            )
+            if attrs_backend == 'onnx':
+                from face_attributes_onnx import OnnxAttributeAnalyzer
+                logger.info("Initializing ONNX genderage attribute analyzer...")
+                self.attr_analyzer = OnnxAttributeAnalyzer()
+            else:
+                logger.info("Initializing DeepFace attribute analyzer...")
+                self.attr_analyzer = FaceAttributeAnalyzer(
+                    actions=('age', 'gender', 'emotion'),
+                    detector_backend=self.deepface_backend,
+                    enforce_detection=False
+                )
 
         # Track data storage
         # Добавляем контейнер для атрибутов:
@@ -582,6 +588,8 @@ def main():
     parser.add_argument('--attr-alpha', type=float, default=0.5, help='EMA smoothing alpha for attributes [0..1]')
     parser.add_argument('--min-face', type=int, default=80, help='Minimal face crop size (pixels)')
     parser.add_argument('--df-backend', default='skip', help='DeepFace detector backend (use "skip")')
+    parser.add_argument('--attrs-backend', default='onnx', choices=['onnx', 'deepface'],
+                        help='Age/gender backend: onnx (fast, default) or deepface (adds emotion)')
 
     parser.add_argument('--no-viz', action='store_true', help='Skip visualization')
     parser.add_argument('--rotate', type=int, default=0, choices=[0, 90, 180, 270],
@@ -601,7 +609,8 @@ def main():
         attr_smooth_alpha=args.attr_alpha,
         min_face_size=args.min_face,
         deepface_backend=args.df_backend,
-        rotate=args.rotate
+        rotate=args.rotate,
+        attrs_backend=args.attrs_backend
     )
 
     # Process video
