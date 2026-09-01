@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Vision Pipeline</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+  :root {
+    --bg: #F5F7F3; --surface: #FFFFFF; --ink: #17201B; --muted: #5A6961;
+    --line: #D7DDD6; --accent: #167A4B; --accent-soft: #E3F1E8;
+    --warn: #B8701C; --warn-soft: #F6EBDB; --code-bg: #EEF2EC;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0F1512; --surface: #161D19; --ink: #E6ECE7; --muted: #96A59C;
+      --line: #263029; --accent: #4CC38A; --accent-soft: #16281E;
+      --warn: #E0A04A; --warn-soft: #2A2214; --code-bg: #121915;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0F1512; --surface: #161D19; --ink: #E6ECE7; --muted: #96A59C;
+    --line: #263029; --accent: #4CC38A; --accent-soft: #16281E;
+    --warn: #E0A04A; --warn-soft: #2A2214; --code-bg: #121915;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif; font-size: 16px; line-height: 1.55; }
+  a { color: var(--accent); }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 48px 24px 96px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 28px; margin-bottom: 40px; display: grid; gap: 14px; }
+  .eyebrow { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+  h1 { font-family: "Unbounded", "Arial Black", sans-serif; font-weight: 700; font-size: clamp(28px, 4.5vw, 44px); line-height: 1.1; margin: 0; letter-spacing: -.01em; text-wrap: balance; }
+  .lede { font-size: 19px; max-width: 64ch; color: var(--ink); margin: 0; text-wrap: pretty; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { font-family: "JetBrains Mono", monospace; font-size: 12px; padding: 4px 10px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); border: 1px solid transparent; }
+  .chip.warn { background: var(--warn-soft); color: var(--warn); }
+  section { margin: 0 0 44px; }
+  h2 { font-family: "Unbounded", sans-serif; font-weight: 500; font-size: 22px; margin: 0 0 6px; letter-spacing: -.01em; text-wrap: balance; }
+  h3 { font-size: 16px; font-weight: 600; margin: 24px 0 8px; }
+  .lbl { display: block; margin-bottom: 12px; }
+  p { max-width: 68ch; margin: 0 0 12px; }
+  ul, ol { max-width: 68ch; padding-left: 22px; margin: 0 0 12px; }
+  li { margin: 0 0 8px; }
+  li::marker { color: var(--muted); font-family: "JetBrains Mono", monospace; font-size: 13px; }
+  code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13.5px; background: var(--code-bg); padding: 1px 5px; border-radius: 3px; }
+  pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13px; line-height: 1.5; background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; overflow-x: auto; margin: 12px 0 16px; }
+  pre code { background: none; padding: 0; font-size: inherit; }
+  .facts { display: grid; grid-template-columns: 1fr; gap: 0; border-top: 1px solid var(--line); margin-top: 12px; }
+  .fact { display: grid; grid-template-columns: 200px 1fr; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .fact dt { font-weight: 600; margin: 0; }
+  .fact dd { margin: 0; color: var(--ink); }
+  .fact dd em { color: var(--muted); font-style: normal; }
+  @media (max-width: 640px) { .fact { grid-template-columns: 1fr; gap: 4px; } }
+  .diagram { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; overflow-x: auto; margin: 12px 0 16px; }
+  .diagram pre.mermaid { background: none; border: 0; padding: 0; margin: 0; }
+  .callout { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 12px 16px; border-radius: 0 6px 6px 0; max-width: 72ch; margin: 12px 0 16px; }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .callout p { margin: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; margin: 12px 0 16px; }
+  .tablewrap { overflow-x: auto; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-family: "JetBrains Mono", monospace; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.hl td { background: var(--accent-soft); font-weight: 600; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+  .card h3 { margin-top: 0; }
+  .card p, .card ul { max-width: none; }
+  .steps { counter-reset: step; list-style: none; padding: 0; max-width: 72ch; }
+  .steps li { counter-increment: step; display: grid; grid-template-columns: 40px 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); margin: 0; }
+  .steps li::before { content: counter(step, decimal-leading-zero); font-family: "JetBrains Mono", monospace; font-size: 13px; color: var(--accent); font-weight: 600; padding-top: 3px; }
+  .phase b { display: block; }
+  footer { border-top: 1px solid var(--line); padding-top: 18px; color: var(--muted); font-size: 14px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <span class="eyebrow">Pixel · Computer Vision · Архитектура</span>
+  <h1>Pixel Vision Pipeline</h1>
+  <p class="lede">Как каждые 10 секунд видео с каждой из 75 сумок превращаются в секунды внимания, зрителей и демографию в кабинетах рекламодателей — и удаляются.</p>
+  <div class="chips">
+    <span class="chip">предложение к обсуждению · 1 сентября 2026</span>
+    <span class="chip">основано на разведке прода</span>
+    <span class="chip warn">нужно решение по 4 вопросам в конце</span>
+  </div>
+</header>
+
+<section>
+  <span class="eyebrow lbl">Что уже есть на платформе</span>
+  <h2>Факты, на которых строится дизайн</h2>
+  <p>Всё ниже проверено на проде, а не предположено. Главное открытие: <b>чанк с камеры — это видео ровно одного impression-слота</b>, у платформы уже есть куда его положить.</p>
+  <dl class="facts">
+    <div class="fact"><dt>Видео с сумки</dt><dd>15 fps, 1280×720, чанки ровно 10 с (~2.8 МБ), raw H.264 без контейнера. <em>Ориентация камеры у сумок разная (53d… боком, e41… прямо).</em></dd></div>
+    <div class="fact"><dt>Куда падает чанк</dt><dd>MinIO <code>pixel-bag-telemetry/&lt;bag_id&gt;/&lt;uuid&gt;.h264</code>. В имени нет времени. Снаружи бакет доступен как S3: <code>s3.joinprojectpixel.com</code>.</dd></div>
+    <div class="fact"><dt>Событие о чанке</dt><dd>Конверт сумки (<code>bag_gateway.envelope_received</code>) несёт <code>group.video.filename</code>, креатив/кампанию слота и GPS. <em>Конверт может приезжать на дни позже видео — как триггер не годится.</em></dd></div>
+    <div class="fact"><dt>Слоты показов</dt><dd><code>telemetry.facts.impression</code> — 10-секундные слоты: сумка, креатив, кампания, время, GPS, зона, рекламодатель, billable, счётчики MAC-адресов (нынешний прокси аудитории).</dd></div>
+    <div class="fact"><dt>Шина событий</dt><dd>RabbitMQ <code>pixel.events</code> (topic), очереди <code>&lt;service&gt;.inbox</code> + <code>.dlq</code>, outbox/inbox-таблицы в каждом сервисе. RabbitMQ и Postgres наружу не выставлены.</dd></div>
+    <div class="fact"><dt>GPU</dt><dd>RTX 5090, 8 vCPU, приватная сеть, интернет только через прокси; S3 прода через прокси доступен. Рядом голосовой бот на 22 ГБ VRAM — не трогаем.</dd></div>
+    <div class="fact"><dt>CV-движок</dt><dd>Ветка <code>rework-5090</code>: детекция лиц → трекинг → взгляд → пол/возраст → re-ID → отчёт. 773 кадров/с суммарно с re-ID, 1115 без.</dd></div>
+  </dl>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Принципы</span>
+  <h2>Пять решений, которые определяют всё остальное</h2>
+  <ol>
+    <li><b>Триггер — объект в MinIO, а не конверт.</b> Конверт джойним лениво по <code>uuid</code> или по «сумка + время» к <code>facts.impression</code>.</li>
+    <li><b>Состояние живёт на сумку, а не на чанк.</b> Человек на стыке двух чанков должен остаться одним человеком: трекер и галерея re-ID переживают границу чанка, чанки сумки идут по порядку на одном воркере.</li>
+    <li><b>Единица выдачи — слот (10 с).</b> Метрики слота ложатся 1:1 на <code>facts.impression</code> и сразу пригодны кабинетам и биллингу. Контакты людей — второй, детальный слой.</li>
+    <li><b>Чанк удаляется сразу после записи результата.</b> Наружу — только анонимные агрегаты; эмбеддинги лиц живут в памяти воркера и умирают с сессией сумки.</li>
+    <li><b>Вписываемся в платформу.</b> Новый сервис <code>vision</code> с теми же inbox/outbox и событиями в <code>pixel.events</code>, а не отдельный остров.</li>
+  </ol>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Архитектура</span>
+  <h2>Путь чанка от камеры до кабинета</h2>
+  <div class="diagram">
+<pre class="mermaid">
+flowchart LR
+  subgraph bag["Сумка"]
+    cam["Камера 15 fps"] --> chunk["чанк .h264 · 10 с"]
+    env["конверт: креатив, GPS, слот"]
+  end
+  subgraph prod["Прод (ovh)"]
+    minio[("MinIO<br/>pixel-bag-telemetry")]
+    rmq{{"RabbitMQ<br/>pixel.events"}}
+    gw["bag-gateway"]
+    tel["telemetry<br/>facts.impression"]
+    vdb[("vision_db")]
+    adv["advertising · billing · analytics"]
+    cab["web-brand · web-staff"]
+  end
+  subgraph gpu["GPU-сервер (5090)"]
+    disp["vision-dispatcher<br/>дедуп · порядок по сумке"]
+    w1["vision-worker 1<br/>состояние сумок A…K"]
+    wn["vision-worker N"]
+  end
+  chunk -- "HTTPS PUT" --> minio
+  env -- "WS" --> gw --> rmq --> tel
+  minio -- "bucket notify (AMQP)" --> rmq
+  rmq -- "vision.inbox" --> disp
+  disp --> w1 & wn
+  w1 & wn -- "S3 GET" --> minio
+  w1 & wn -- "слот + контакты" --> vdb
+  vdb -- "outbox: vision.slot.measured" --> rmq
+  rmq --> adv --> cab
+  tel --> cab
+  w1 & wn -. "S3 DELETE после коммита" .-> minio
+</pre>
+  </div>
+  <div class="grid2">
+    <div class="card"><h3>MinIO → RabbitMQ</h3><p>Штатные bucket notifications MinIO (<code>MINIO_NOTIFY_AMQP_*</code>) на <code>s3:ObjectCreated:*</code> бакета, routing key <code>storage.bag_video.created</code>. Ноль кода на сумке и в bag-gateway.</p></div>
+    <div class="card"><h3>Сеть GPU ↔ прод</h3><p>RabbitMQ и Postgres не публичны. Рекомендация — WireGuard между GPU-VM и ovh: одна настройка, дальше всё «локально». Альтернатива — TLS-роут для AMQP в traefik и доступ к БД только через API. Для MVP хватит SSH-туннеля.</p></div>
+    <div class="card"><h3>vision-dispatcher</h3><p>Один процесс: читает <code>vision.inbox</code>, дедуплицирует по <code>uuid</code> (таблица <code>chunk_job</code>), сортирует по сумке и времени, раздаёт воркерам по хэшу <code>bag_id</code>. Раз в минуту сверяет бакет с <code>chunk_job</code> — подбирает чанки с потерянными уведомлениями.</p></div>
+    <div class="card"><h3>vision-worker × N</h3><p>Процесс = CUDA-сессия с моделями и словарём <code>bag_id → состояние</code> (трекер, галерея re-ID, незакрытые персоны, ориентация камеры). Чанк на 10 с обрабатывается за 0.2–0.4 с. Персона закрывается через 3 с отсутствия в кадре — рождается контакт. Сессия сумки выселяется после 5 минут тишины.</p></div>
+  </div>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Жизненный цикл чанка</span>
+  <h2>Восемь шагов и что происходит при сбое</h2>
+  <ol class="steps">
+    <li>Сумка выкладывает <code>&lt;bag&gt;/&lt;uuid&gt;.h264</code> в MinIO.</li>
+    <li>MinIO публикует <code>storage.bag_video.created</code>; сообщение попадает в <code>vision.inbox</code>.</li>
+    <li>Dispatcher создаёт <code>chunk_job(uuid, bag_id, key, status=queued)</code>; дубликат — ack и выход.</li>
+    <li>Воркер сумки скачивает чанк (S3 GET, ~2.8 МБ, ~100 мс через прокси).</li>
+    <li>Инференс с продолжением состояния сумки: детекция → трекинг → взгляд → пол/возраст → re-ID.</li>
+    <li>Одна транзакция: <code>slot_measurement</code>, закрытые <code>contact</code>, <code>chunk_job.status=done</code>, записи в <code>outbox</code>. Только после коммита — ack.</li>
+    <li>Outbox-relay публикует <code>vision.slot.measured</code> и <code>vision.contact.recorded</code> в <code>pixel.events</code>.</li>
+    <li>S3 DELETE чанка. Страховка — lifecycle-правило бакета: TTL 24 ч для всего, что не удалили сами.</li>
+  </ol>
+  <div class="callout warn"><p><b>Сбой:</b> три ретрая с паузой, затем <code>chunk_job.status=failed</code> и сообщение в <code>vision.inbox.dlq</code>. Чанк остаётся до TTL, чтобы его можно было переобработать руками.</p></div>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Контракт данных</span>
+  <h2>Два события и четыре таблицы</h2>
+  <h3><code>vision.slot.measured</code> — на каждый чанк, то есть на каждый 10-секундный слот</h3>
+<pre><code>{
+  "bag_id": "53d3747a-…", "chunk_uuid": "1caee1ce-…",
+  "slot_started_at": "2026-08-28T14:41:02Z", "slot_ended_at": "2026-08-28T14:41:12Z",
+  "creative_id": "7320124b-…", "campaign_id": "54a56c11-…",   // из конверта или facts.impression; может дозаполниться позже
+  "people_in_view": 4,       // уникальные персоны в слоте, с учётом re-ID между чанками
+  "viewers": 2,              // смотрели на рекламу ≥ 0.2 с
+  "engaged": 1,              // смотрели ≥ 1 с
+  "attention_s": 3.4,        // суммарные секунды взгляда
+  "by_gender": {"male": 2, "female": 0, "unknown": 2},
+  "by_age_group": {"18-24": 1, "25-34": 1},
+  "quality": {"frames": 150, "processed": 75, "decode_errors": 2, "processing_ms": 310, "model_version": "v2.3"}
+}</code></pre>
+  <h3><code>vision.contact.recorded</code> — на каждого человека, когда он покинул кадр</h3>
+<pre><code>{
+  "bag_id": "…", "person_key": "sess-53d-2148",   // уникален только внутри сессии сумки — это не идентификатор человека
+  "first_seen_at": "…", "last_seen_at": "…", "time_in_view_s": 24.6,
+  "attention_s": 9.5, "max_continuous_look_s": 7.4, "attention_share_pct": 38.6,
+  "gender": "male", "age_group": "25-34",
+  "slots": ["1caee1ce-…", "9f852b51-…"]
+}</code></pre>
+  <h3>Таблицы <code>vision_db</code></h3>
+  <ul>
+    <li><code>chunk_job</code> — uuid, сумка, ключ объекта, статус, попытки, воркер, тайминги, ошибка.</li>
+    <li><code>slot_measurement</code> — поля события слота; hypertable по <code>slot_started_at</code>.</li>
+    <li><code>contact</code> — поля события контакта; hypertable.</li>
+    <li><code>bag_camera_config</code> — ориентация камеры и fps на сумку (сейчас в парке две разные ориентации).</li>
+  </ul>
+  <p>Обогащение креативом и GPS — на чтении: <code>JOIN facts.impression</code> по сумке и пересечению 10-секундных окон (чанки и слоты синхронны с точностью до секунд), либо по <code>chunk_uuid</code> из конверта, когда он доехал.</p>
+  <div class="grid2">
+    <div class="card"><h3>Рекламодателю (web-brand)</h3><p>Показы → <b>реальные зрители</b>, вовлечённые, секунды внимания, доля смотревших, демография, карта по GPS, разрез по креативам и часам.</p></div>
+    <div class="card"><h3>Админу (web-staff)</h3><p>То же по сумкам, курьерам и зонам, плюс здоровье пайплайна: лаг, доля упавших чанков, качество камер (ошибки декодирования, тёмные кадры).</p></div>
+  </div>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Ёмкость и задержка</span>
+  <h2>75 сумок = 1125 кадров в секунду</h2>
+  <p>Сумка пишет непрерывно: 15 fps, чанк каждые 10 секунд. Все цифры ниже — замеры на реальном часовом видео с толпой, рядом с работающим голосовым ботом.</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>Конфигурация</th><th class="num">Кадров/с</th><th class="num">Сумок</th></tr></thead>
+    <tbody>
+      <tr><td>Сейчас: 8 vCPU, полный стек с re-ID</td><td class="num">773</td><td class="num">≈ 51</td></tr>
+      <tr><td>Сейчас без re-ID</td><td class="num">1 115</td><td class="num">≈ 74</td></tr>
+      <tr class="hl"><td>16 vCPU (софт готов, упор в CPU)</td><td class="num">1 500 – 2 200</td><td class="num">≈ 100 – 145</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout"><p>Для флота в 75 сумок нужны <b>16 vCPU</b> у GPU-VM. Вынос эмбеддингов re-ID в отдельный поток вернёт ещё ~30 %. Задержка «чанк выложен → метрики в кабинете» — 1–3 с при свободной очереди; алерт при лаге больше 60 с.</p></div>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Надёжность и приватность</span>
+  <h2>Что удерживает систему в норме</h2>
+  <div class="grid2">
+    <div class="card"><h3>Надёжность</h3><ul>
+      <li>Идемпотентность по <code>chunk_uuid</code>; ack только после коммита; DLQ; ретраи с backoff.</li>
+      <li>Сверка бакет ↔ <code>chunk_job</code> раз в минуту.</li>
+      <li>Метрики в Prometheus/Grafana: глубина очереди, лаг, чанков/мин, fps воркеров, GPU, ошибки, размер бакета.</li>
+      <li>Алерты: лаг &gt; 60 с, воркер молчит, failed &gt; 2 % за 10 мин, диск GPU-сервера &lt; 10 ГБ.</li>
+      <li>Docker compose с <code>restart: unless-stopped</code>, модели внутри образа.</li>
+    </ul></div>
+    <div class="card"><h3>Приватность</h3><ul>
+      <li>Кадры и лица не сохраняются никуда.</li>
+      <li>Эмбеддинги — только в памяти воркера, стираются с сессией сумки.</li>
+      <li><code>person_key</code> не связывает человека между сессиями и сумками.</li>
+      <li>Наружу — только счётчики и возрастные группы.</li>
+      <li>Чанк удаляется сразу после обработки, максимум живёт 24 ч по TTL.</li>
+    </ul></div>
+  </div>
+</section>
+
+<section>
+  <span class="eyebrow lbl">План внедрения</span>
+  <h2>Три недели до кабинетов</h2>
+  <ol class="steps">
+    <li class="phase"><b>Неделя 1 — каркас сервиса vision.</b> Dispatcher и воркеры со стейтом на сумку, <code>vision_db</code>, S3 GET/DELETE, <code>chunk_job</code>, метрики. Триггер пока — опрос бакета, без зависимости от сети RMQ. Прогон на живом потоке двух сумок.</li>
+    <li class="phase"><b>Неделя 2 — интеграция.</b> MinIO notify → RabbitMQ, WireGuard, outbox-события, обогащение из <code>facts.impression</code>, <code>bag_camera_config</code>, дашборд здоровья в Grafana.</li>
+    <li class="phase"><b>Неделя 3 — кабинеты и биллинг.</b> Витрины в analytics, карточки в web-brand и web-staff, решение по <code>billable</code>. Параллельно: заявка на 16 vCPU, re-ID в отдельный поток, калибровка возраста по ground truth.</li>
+    <li class="phase"><b>Дальше — hardening.</b> Алерты, автоскейл воркеров по глубине очереди, второй GPU-хост при флоте больше 100.</li>
+  </ol>
+</section>
+
+<section>
+  <span class="eyebrow lbl">Открытые вопросы</span>
+  <h2>Что нужно решить командой</h2>
+  <ul>
+    <li>Кто владеет <code>vision_db</code> и событиями — отдельный сервис <code>vision</code> (как advertising и telemetry) или модуль внутри telemetry?</li>
+    <li>Меняем ли биллинг: платить за реальных зрителей и секунды внимания вместо MAC-счётчиков?</li>
+    <li>Нужна ли выборка чанков для контроля качества — например, 1 % хранить сутки с размеченным видео?</li>
+    <li>Ориентация камеры: можно ли слать <code>rotate</code> в конверте с сумки, чтобы не вести таблицу руками?</li>
+  </ul>
+  <div class="callout warn"><p><b>Побочно найдено:</b> в <code>telemetry.inbox.dlq</code> лежит 315 отклонённых <code>pixie.bag_queue_computed</code> — кому-то стоит посмотреть.</p></div>
+</section>
+
+<footer>Полная версия документа: <code>docs/PIPELINE.md</code> в ветке <code>rework-5090</code> репозитория CV_Pixel.</footer>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/11.4.1/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true, theme: window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral"});</script>
+</body>
+</html>
