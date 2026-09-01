@@ -19,10 +19,10 @@ import threading
 import time
 from pathlib import Path
 
-CAMERA_FPS = 25.0
+CAMERA_FPS = 15.0  # камеры сумок пишут 15 fps (group.video.fps в конверте события)
 
 
-def run_worker(video: str, out: str, attrs: bool, viz: bool, batch_size: int, rotate: int):
+def run_worker(video: str, out: str, attrs: bool, viz: bool, batch_size: int, rotate: int, fps: float = 15.0):
     import logging
     logging.disable(logging.INFO)
     from pipeline import GazeTrackingPipeline
@@ -35,6 +35,7 @@ def run_worker(video: str, out: str, attrs: bool, viz: bool, batch_size: int, ro
         batch_size=batch_size,
         enable_attributes=attrs,
         rotate=rotate,
+        default_fps=fps,
     )
     init_time = time.time() - t0
 
@@ -51,7 +52,7 @@ def run_worker(video: str, out: str, attrs: bool, viz: bool, batch_size: int, ro
         'proc_time_s': round(proc_time, 2),
         'frames': metrics.total_frames,
         'fps': round(metrics.total_frames / proc_time, 2) if proc_time > 0 else 0,
-        'realtime_factor': round(metrics.total_frames / proc_time / CAMERA_FPS, 2) if proc_time > 0 else 0,
+        'realtime_factor': round(metrics.total_frames / proc_time / fps, 2) if proc_time > 0 else 0,
         'tracks': metrics.total_tracks,
         'attrs': attrs,
         'viz': viz,
@@ -146,7 +147,7 @@ def run_orchestrator(video: str, workers_list, out: str, attrs: bool, viz: bool,
             'per_worker': worker_results,
             'total_fps': round(total_fps, 2),
             'avg_fps_per_worker': round(total_fps / len(ok), 2) if ok else 0,
-            'max_concurrent_bags_25fps': round(total_fps / CAMERA_FPS, 2),
+            'max_concurrent_bags_15fps': round(total_fps / CAMERA_FPS, 2),
             'gpu_mem_baseline_mib': base_mem,
             'gpu_mem_peak_mib': peak_mem,
             'gpu_mem_delta_mib': peak_mem - base_mem,
@@ -171,10 +172,11 @@ def main():
     ap.add_argument('--viz', action='store_true', help='Write annotated video')
     ap.add_argument('--batch-size', type=int, default=16)
     ap.add_argument('--rotate', type=int, default=0, choices=[0, 90, 180, 270])
+    ap.add_argument('--fps', type=float, default=15.0, help='camera fps for raw h264 (bags: 15)')
     args = ap.parse_args()
 
     if args.worker:
-        run_worker(args.video, args.out, args.attrs, args.viz, args.batch_size, args.rotate)
+        run_worker(args.video, args.out, args.attrs, args.viz, args.batch_size, args.rotate, args.fps)
     else:
         run_orchestrator(args.video, args.workers, args.out, args.attrs, args.viz,
                          args.batch_size, args.rotate)

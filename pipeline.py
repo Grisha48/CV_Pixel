@@ -78,7 +78,8 @@ class GazeTrackingPipeline:
         deepface_backend: str = 'skip',     # 'skip' т.к. кропы уже готовы
         rotate: int = 0,                    # 0/90/180/270 — поворот кадра по часовой (камера сумки стоит боком)
         attrs_backend: str = 'onnx',        # 'onnx' (genderage, быстрый) | 'deepface' (age/gender/emotion, тяжёлый)
-        detect_stride: int = 2              # обрабатывать каждый N-й кадр (пропущенные не декодируются)
+        detect_stride: int = 2,             # обрабатывать каждый N-й кадр (пропущенные не декодируются)
+        default_fps: float = 15.0           # fps камеры сумки для raw .h264 (в контейнере его нет; из конверта: 15)
     ):
         """
         Initialize gaze tracking pipeline
@@ -112,6 +113,7 @@ class GazeTrackingPipeline:
         self._torch_rot_k = {0: 0, 90: 3, 180: 2, 270: 1}[rotate]
 
         self.detect_stride = max(1, int(detect_stride))
+        self.default_fps = float(default_fps)
 
         self.enable_attributes = enable_attributes
         self.attr_stride = max(1, int(attr_stride))
@@ -188,8 +190,8 @@ class GazeTrackingPipeline:
         self._persons = 0        # уникальные по эмбеддингу
         self._anon_count = 0     # треки >=0.5s, у которых (пока) нет эмбеддинга
         self._attention_total_s = 0.0
-        self._dt = self.detect_stride / 25.0        # уточняется в process_video
-        self._fps = 25.0                            # уточняется в process_video
+        self._dt = self.detect_stride / self.default_fps  # уточняется в process_video
+        self._fps = self.default_fps                # уточняется в process_video
         self._min_person_samples = 7                # уточняется в process_video
 
         # Track data storage
@@ -244,10 +246,14 @@ class GazeTrackingPipeline:
         # Get video properties.
         # Raw .h264 elementary streams (bag camera chunks) carry no reliable
         # fps/frame-count metadata — fall back to the known camera rate.
+        # ВАЖНО: cv2 для raw h264 молча отдаёт 25, а камеры сумок пишут 15
+        # (поле group.video.fps в конверте события). Для raw-потока всегда
+        # берём default_fps; контейнерный fps используем только для mp4/mkv.
         fps = cap.get(cv2.CAP_PROP_FPS)
-        if not fps or fps != fps or fps <= 0 or fps > 240:
-            logger.warning(f"Unreliable FPS from container ({fps}), assuming 25")
-            fps = 25.0
+        is_raw = str(input_path).lower().endswith(('.h264', '.264', '.h265', '.hevc'))
+        if is_raw or not fps or fps != fps or fps <= 0 or fps > 240:
+            logger.info(f"Using default camera fps={self.default_fps} (raw stream / unreliable container fps {fps})")
+            fps = self.default_fps
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if total_frames <= 0:
             total_frames = 0  # unknown (raw stream)
@@ -1043,6 +1049,8 @@ def main():
                         help='Rotate frames clockwise before processing (bag cameras are mounted sideways)')
     parser.add_argument('--detect-stride', type=int, default=2,
                         help='Process every N-th frame (skipped frames are not even decoded)')
+    parser.add_argument('--fps', type=float, default=15.0,
+                        help='Camera fps for raw .h264 input (bag cameras record at 15)')
 
     args = parser.parse_args()
 
@@ -1060,7 +1068,8 @@ def main():
         deepface_backend=args.df_backend,
         rotate=args.rotate,
         attrs_backend=args.attrs_backend,
-        detect_stride=args.detect_stride
+        detect_stride=args.detect_stride,
+        default_fps=args.fps
     )
 
     # Process video
