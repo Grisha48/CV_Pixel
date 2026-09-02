@@ -95,11 +95,11 @@ GPU-сервер:
 ### Таблицы `vision_db`
 
 - `chunk_job(uuid PK, bag_id, object_key, size_bytes, object_created_at, status, attempts, worker, started_at, finished_at, error)`
-- `slot_measurement(chunk_uuid PK, bag_id, slot_started_at, slot_ended_at, creative_id, campaign_id, people_in_view, viewers, engaged, attention_s, by_gender jsonb, by_age_group jsonb, quality jsonb)` — hypertable по `slot_started_at`
+- `slot_measurement(impression_id PK /* == packet_id == имя чанка */, bag_id, slot_started_at, slot_ended_at, creative_id, campaign_id, people_in_view, viewers, engaged, attention_s, by_gender jsonb, by_age_group jsonb, quality jsonb)` — hypertable по `slot_started_at`
 - `contact(id, bag_id, person_key, first_seen_at, last_seen_at, time_in_view_s, attention_s, max_continuous_look_s, gender, age_group, slots uuid[])` — hypertable
 - ~~`bag_camera_config`~~ — не нужна: ориентация камер будет единой у всего флота (решение 02.09); остаётся один глобальный параметр `rotate` в конфиге сервиса с возможностью override на сумку на всякий случай
 
-Обогащение креативом/GPS: на чтении — `JOIN facts.impression ON bag_id AND slot_started_at BETWEEN slot_started_at−2s AND slot_ended_at+2s` (слоты и чанки оба 10-секундные и синхронны с точностью до секунд), либо по `chunk_uuid` из конверта, когда он доехал.
+**Обогащение — тривиально: `packet_id` (имя файла чанка) == `facts.impression.impression_id`** (подтверждено на проде: один ряд event_log = один показ = один видеофайл; ключ кладёт bag-gateway, `api/telemetry.py:400`). `slot_measurement.impression_id` — прямой внешний ключ к показу со всеми его атрибутами (креатив, кампания, GPS, зона, рекламодатель). Джойны по времени не нужны; конверт больше не критичен даже для обогащения.
 
 ### Что показывать в кабинетах
 
@@ -149,3 +149,20 @@ GPU-сервер:
 
 - **Мета объекта пуста** (только content-type): предложить прошивке класть при аплоаде `x-amz-meta-ts`, `x-amz-meta-gps`, `x-amz-meta-creative` — уберёт зависимость от опаздывающих конвертов и упростит джойны. До этого — джойн по mtime/слотам, как описано.
 - Побочно найдено: в `telemetry.inbox.dlq` 315 отклонённых `pixie.bag_queue_computed` — команде бэкенда посмотреть.
+
+
+## 12. Витрина для клиента: где, когда, кому (добавлено 2026-09-02)
+
+Единица правды — **показ** (`impression_id`): 10-сек слот, у которого уже есть «что» (креатив, кампания), «когда» (slot_started_at), «где» (GPS, зона) и статус проигрывания (completed / interrupted / stub). Vision добавляет «кому»: `impression_audience(impression_id PK, people_in_view, viewers, engaged, attention_s, by_gender, by_age_group, quality)`.
+
+**Словарь метрик для клиента (важно говорить честно):**
+- **Показ** — слот, где креатив реально проигрался (status=completed; interrupted — пропорционально).
+- **Контакт** — человек, находившийся в поле зрения экрана во время показа. НЕ называем это «охватом»: между сменами/сумками мы людей не связываем (и не хотим — приватность), значит «уникальный охват за неделю» обещать нельзя.
+- **Взгляд** — контакт, смотревший на экран ≥ 0.2 с; **вовлечённый** — ≥ 1 с (пороги — конфиг, согласовать с продажами).
+- **Внимание** — суммарные секунды взгляда. Валюта продукта.
+- **Демография** — пол/возраст только по уверенным оценкам, остальное честный unknown.
+- **Покрытие данных** — доля показов, по которым есть аудиторные метрики («93 % показов измерено»); слоты без чанка/тёмная камера — «нет данных», а не ноль.
+
+**Экран кампании (web-brand):** KPI-шапка (показы → контакты → взгляды → вовлечённые → секунды внимания → ср. внимание на зрителя) · график по часам/дням · разрез по креативам (какой ролик собирает взгляд) · карта внимания (GPS слотов, вес — attention_s; зоны уже есть) · демография зрителей · покрытие данных. Админу (web-staff) — то же по сумкам/курьерам/зонам + здоровье пайплайна.
+
+**Поток:** vision публикует `vision.slot.measured` (ключ — impression_id) → консюмер в advertising/analytics пишет `impression_audience` → витрины = `facts.impression ⋈ impression_audience`, continuous aggregates по кампании/часу/зоне/креативу.
