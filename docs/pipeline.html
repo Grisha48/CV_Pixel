@@ -171,9 +171,9 @@ flowchart LR
     <li>Инференс с продолжением состояния сумки: детекция → трекинг → взгляд → пол/возраст → re-ID.</li>
     <li>Одна транзакция: <code>slot_measurement</code>, закрытые <code>contact</code>, <code>chunk_job.status=done</code>, записи в <code>outbox</code>. Только после коммита — ack.</li>
     <li>Outbox-relay публикует <code>vision.slot.measured</code> и <code>vision.contact.recorded</code> в <code>pixel.events</code>.</li>
-    <li>S3 DELETE чанка. Страховка — lifecycle-правило бакета: TTL 24 ч для всего, что не удалили сами.</li>
+    <li>S3 DELETE чанка. Страховка — lifecycle-правило бакета: TTL 1 час (официально видео не хранится; ретраи укладываются в этот час).</li>
   </ol>
-  <div class="callout warn"><p><b>Сбой:</b> три ретрая с паузой, затем <code>chunk_job.status=failed</code> и сообщение в <code>vision.inbox.dlq</code>. Чанк остаётся до TTL, чтобы его можно было переобработать руками.</p></div>
+  <div class="callout warn"><p><b>Сбой:</b> три ретрая с паузой, затем <code>chunk_job.status=failed</code> и сообщение в <code>vision.inbox.dlq</code>. Чанк живёт максимум час; «выдернуть» конкретный чанк можно debug-флагом на сумку до удаления, только по явной команде.</p></div>
 </section>
 
 <section>
@@ -205,7 +205,7 @@ flowchart LR
     <li><code>chunk_job</code> — uuid, сумка, ключ объекта, статус, попытки, воркер, тайминги, ошибка.</li>
     <li><code>slot_measurement</code> — поля события слота; hypertable по <code>slot_started_at</code>.</li>
     <li><code>contact</code> — поля события контакта; hypertable.</li>
-    <li><code>bag_camera_config</code> — ориентация камеры и fps на сумку (сейчас в парке две разные ориентации).</li>
+    <li><s><code>bag_camera_config</code></s> — не нужна: ориентация камер будет единой (решение 02.09), остаётся глобальный <code>rotate</code> в конфиге.</li>
   </ul>
   <p>Обогащение креативом и GPS — на чтении: <code>JOIN facts.impression</code> по сумке и пересечению 10-секундных окон (чанки и слоты синхронны с точностью до секунд), либо по <code>chunk_uuid</code> из конверта, когда он доехал.</p>
   <div class="grid2">
@@ -245,7 +245,7 @@ flowchart LR
       <li>Эмбеддинги — только в памяти воркера, стираются с сессией сумки.</li>
       <li><code>person_key</code> не связывает человека между сессиями и сумками.</li>
       <li>Наружу — только счётчики и возрастные группы.</li>
-      <li>Чанк удаляется сразу после обработки, максимум живёт 24 ч по TTL.</li>
+      <li>Чанк удаляется сразу после обработки; страховочный TTL бакета — 1 час.</li>
     </ul></div>
   </div>
 </section>

@@ -56,9 +56,9 @@ GPU-сервер:
 5. Инференс с продолжением состояния сумки: детекция → трекинг → взгляд → пол/возраст → re-ID.
 6. Запись в одной транзакции: `slot_measurement`, закрытые `contact`, `chunk_job.status=done`, записи в `outbox`. Только после коммита — ack сообщения.
 7. Outbox-relay публикует `vision.slot.measured` (и `vision.contact.recorded`) в `pixel.events`.
-8. S3 DELETE чанка. Страховка: lifecycle-правило на бакете — TTL 24 ч для всего, что не удалили (упавшие задачи, ретраи).
+8. S3 DELETE чанка. Страховка: lifecycle-правило на бакете — TTL 1 час для всего, что не удалили сами (ретраи укладываются в этот час); официально видео не хранится.
 
-Ошибки: 3 ретрая с паузой, затем `chunk_job.status=failed` + сообщение в `vision.inbox.dlq`; чанк остаётся до TTL, чтобы можно было переобработать вручную.
+Ошибки: 3 ретрая с паузой, затем `chunk_job.status=failed` + сообщение в `vision.inbox.dlq`; чанк остаётся до часового TTL (успеть переобработать), затем удаляется безусловно. Для отладки — debug-флаг на сумку: скопировать конкретный чанк в служебное место перед удалением, только по явной команде.
 
 ## 5. Контракт данных
 
@@ -97,7 +97,7 @@ GPU-сервер:
 - `chunk_job(uuid PK, bag_id, object_key, size_bytes, object_created_at, status, attempts, worker, started_at, finished_at, error)`
 - `slot_measurement(chunk_uuid PK, bag_id, slot_started_at, slot_ended_at, creative_id, campaign_id, people_in_view, viewers, engaged, attention_s, by_gender jsonb, by_age_group jsonb, quality jsonb)` — hypertable по `slot_started_at`
 - `contact(id, bag_id, person_key, first_seen_at, last_seen_at, time_in_view_s, attention_s, max_continuous_look_s, gender, age_group, slots uuid[])` — hypertable
-- `bag_camera_config(bag_id PK, rotate smallint, fps smallint, notes)` — ориентация камеры на сумку (сейчас две ориентации в парке)
+- ~~`bag_camera_config`~~ — не нужна: ориентация камер будет единой у всего флота (решение 02.09); остаётся один глобальный параметр `rotate` в конфиге сервиса с возможностью override на сумку на всякий случай
 
 Обогащение креативом/GPS: на чтении — `JOIN facts.impression ON bag_id AND slot_started_at BETWEEN slot_started_at−2s AND slot_ended_at+2s` (слоты и чанки оба 10-секундные и синхронны с точностью до секунд), либо по `chunk_uuid` из конверта, когда он доехал.
 
@@ -138,10 +138,14 @@ GPU-сервер:
 3. **Неделя 3 — кабинеты и биллинг.** Витрины в analytics, карточки в web-brand/web-staff, решение по `billable`. Параллельно: заявка на 16 vCPU, вынос re-ID в поток, калибровка возраста по ground truth.
 4. **Дальше** — hardening: алерты, автоскейл воркеров по глубине очереди, второй GPU-хост при росте флота > 100.
 
-## 10. Открытые вопросы к команде
+## 10. Решения (зафиксировано 2026-09-02)
 
-- Кто владелец `vision_db` и событий — отдельный сервис `vision` (как advertising/telemetry) или модуль внутри telemetry?
-- Меняем ли модель биллинга: платить за реальных зрителей/секунды внимания вместо MAC-счётчиков?
-- Нужна ли выборка чанков для контроля качества (например, 1 % хранить сутки с размеченным видео)?
-- Синхронизация ориентации камеры: можно ли слать `rotate` в конверте, чтобы не вести таблицу руками?
-- Побочно найдено: в `telemetry.inbox.dlq` лежит 315 отклонённых `pixie.bag_queue_computed` — кому-то стоит посмотреть.
+- **`vision` — отдельный сервис** в стиле остальных (inbox/outbox, своя БД `vision_db`).
+- **Биллинг не меняем**: события vision — аналитика для кабинетов, `billable` считается как раньше.
+- **Чанки не храним**: удаление сразу после обработки, ретраи ≤ 1 ч, TTL бакета 1 ч. «Выдернуть» конкретный чанк можно только явной командой (debug-флаг на сумку) до его удаления.
+- **Ориентация камер единая** у всего флота (в тестах была разная) — глобальный `rotate` в конфиге, без таблицы.
+
+## 11. Остались открытыми
+
+- **Мета объекта пуста** (только content-type): предложить прошивке класть при аплоаде `x-amz-meta-ts`, `x-amz-meta-gps`, `x-amz-meta-creative` — уберёт зависимость от опаздывающих конвертов и упростит джойны. До этого — джойн по mtime/слотам, как описано.
+- Побочно найдено: в `telemetry.inbox.dlq` 315 отклонённых `pixie.bag_queue_computed` — команде бэкенда посмотреть.
